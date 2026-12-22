@@ -1,0 +1,886 @@
+﻿diff --git a/src/ggml-cuda/conv2d.cu b/src/ggml-cuda/conv2d.cu
+index c5e1836..8c80d7f 100644
+--- a/src/ggml-cuda/conv2d.cu
++++ b/src/ggml-cuda/conv2d.cu
+@@ -1,6 +1,9 @@
+ #include "conv2d.cuh"
+ #include "convert.cuh"
+ #include "mma.cuh"
++#if defined(GGML_USE_HIP)
++#include <cstdlib>
++#endif
+ 
+ struct conv_params {
+     const int64_t IW, IH;
+@@ -331,6 +334,263 @@ static void conv2d_cuda_f32(const float * X_D, const float * K_D, float * Y_D, c
+     conv2d_cuda<float>(X_D, K_D, Y_D, P, st);
+ }
+ 
++#if defined(GGML_USE_HIP)
++// ---- Custom RDNA3 (gfx1100/gfx1151) Wave32 WMMA 3x3 Conv2d Fast Path ----
++// Eliminates ggml's 16-scalar ds_read_u16 load_ldmatrix_trans + div/mod scalar loads + separate pad buffer.
++// Rollback toggle: GGML_HIP_CONV2D_V9=0.
++
++static __global__ void conv2d_rdna3_nchw_f32_to_nhwc_f16(
++    const float * __restrict__ x,
++    half * __restrict__ x_nhwc,
++    const int64_t ic,
++    const int64_t n_in) {
++    __shared__ half smem[32][33];
++    const int tx = threadIdx.x;
++    const int ty = threadIdx.y;
++    const int64_t p0 = int64_t(blockIdx.x) * 32;
++    const int64_t c0 = int64_t(blockIdx.y) * 32;
++
++    #pragma unroll
++    for (int r = 0; r < 32; r += 8) {
++        const int64_t c = c0 + ty + r;
++        const int64_t p = p0 + tx;
++        smem[ty + r][tx] = (c < ic && p < n_in)
++            ? __float2half(x[c * n_in + p])
++            : __float2half(0.0f);
++    }
++    __syncthreads();
++
++    #pragma unroll
++    for (int r = 0; r < 32; r += 8) {
++        const int64_t p = p0 + ty + r;
++        const int64_t c = c0 + tx;
++        if (p < n_in && c < ic) {
++            x_nhwc[p * ic + c] = smem[tx][ty + r];
++        }
++    }
++}
++
++static __global__ void conv2d_rdna3_w_oik9_to_ok9i_f16(
++    const half * __restrict__ w,
++    half * __restrict__ w_okc,
++    const int64_t ic) {
++    __shared__ half smem[32][10];
++    const int tx = threadIdx.x; // 0..31 (tap 0..8)
++    const int ty = threadIdx.y; // 0..7
++    const int64_t oc = blockIdx.x;
++    const int64_t c0 = int64_t(blockIdx.y) * 32;
++    const int64_t w_off = oc * ic * 9;
++
++    if (tx < 9) {
++        #pragma unroll
++        for (int r = 0; r < 32; r += 8) {
++            const int64_t c = c0 + ty + r;
++            if (c < ic) {
++                smem[ty + r][tx] = w[w_off + c * 9 + tx];
++            }
++        }
++    }
++    __syncthreads();
++
++    const int64_t c = c0 + tx;
++    if (c < ic) {
++        for (int tap = ty; tap < 9; tap += 8) {
++            w_okc[w_off + int64_t(tap) * ic + c] = smem[tx][tap];
++        }
++    }
++}
++
++template <int BK, bool NO_PAD>
++static __global__ __launch_bounds__(128) void conv2d_rdna3_wmma_f16_nchw_kernel(
++    const half * __restrict__ x_nhwc,
++    const half * __restrict__ w_okc,
++    float * __restrict__ y_nchw,
++    const int ih, const int iw,
++    const int oh, const int ow,
++    const int py, const int px,
++    const int ic) {
++#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1151__)
++    using f16_t  = _Float16;
++    using f16x16 = f16_t __attribute__((ext_vector_type(16)));
++    using f32x8  = float __attribute__((ext_vector_type(8)));
++
++    constexpr int BM = 64, BN = 64;
++    constexpr int SA = BK + 8, SB = BK + 8;
++    constexpr int U4_PER_THR = BK / 16;
++
++    __shared__ f16_t smem_a[BM * SA];
++    __shared__ f16_t smem_b[BN * SB];
++
++    const f16_t * __restrict__ x = reinterpret_cast<const f16_t *>(x_nhwc);
++    const f16_t * __restrict__ w = reinterpret_cast<const f16_t *>(w_okc);
++
++    const int tid  = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const int wm   = (warp >> 1) * 32;
++    const int wn   = (warp & 1) * 32;
++    const int bm   = int(blockIdx.y) * BM;
++    const int bn   = int(blockIdx.x) * BN;
++
++    const int hw = oh * ow;
++    const int64_t k_tot = int64_t(9) * ic;
++
++    const int row = tid >> 1;
++    const int col = (tid & 1) * (BK / 2);
++    const int co_g = bm + row;
++    const int pix  = bn + row;
++    const bool pix_ok = (pix < hw);
++
++    int oy = 0, ox = 0;
++    if (pix_ok) {
++        oy = pix / ow;
++        ox = pix - oy * ow;
++    }
++
++    f32x8 c_acc[2][2];
++    #pragma unroll
++    for (int i = 0; i < 2; ++i)
++        #pragma unroll
++        for (int j = 0; j < 2; ++j)
++            c_acc[i][j] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
++
++    const int lane_row = lane & 15;
++    const int lane_grp = lane >> 4;
++    const uint4 zero4  = {0u, 0u, 0u, 0u};
++
++    for (int kh = 0; kh < 3; ++kh) {
++        const int iy = oy + kh - py;
++        const bool h_ok = NO_PAD ? pix_ok : (pix_ok && iy >= 0 && iy < ih);
++        for (int kw = 0; kw < 3; ++kw) {
++            const int ix = ox + kw - px;
++            const bool b_in = NO_PAD ? pix_ok : (h_ok && ix >= 0 && ix < iw);
++            const int tap = kh * 3 + kw;
++            const f16_t * wb = w + int64_t(co_g) * k_tot + int64_t(tap) * ic + col;
++            const f16_t * xb = b_in ? (x + (int64_t(iy) * iw + ix) * ic + col) : nullptr;
++
++            for (int ck = 0; ck < ic; ck += BK) {
++                const uint4 * wp = reinterpret_cast<const uint4 *>(wb + ck);
++                uint4 * sa = reinterpret_cast<uint4 *>(&smem_a[row * SA + col]);
++                #pragma unroll
++                for (int u = 0; u < U4_PER_THR; ++u) sa[u] = wp[u];
++
++                uint4 * sb = reinterpret_cast<uint4 *>(&smem_b[row * SB + col]);
++                if (b_in) {
++                    const uint4 * xp = reinterpret_cast<const uint4 *>(xb + ck);
++                    #pragma unroll
++                    for (int u = 0; u < U4_PER_THR; ++u) sb[u] = xp[u];
++                } else {
++                    #pragma unroll
++                    for (int u = 0; u < U4_PER_THR; ++u) sb[u] = zero4;
++                }
++                __syncthreads();
++
++                #pragma unroll
++                for (int kk = 0; kk < BK; kk += 16) {
++                    f16x16 af[2], bf[2];
++                    #pragma unroll
++                    for (int i = 0; i < 2; ++i) {
++                        const f16_t * pa = &smem_a[(wm + i * 16 + lane_row) * SA + kk];
++                        #pragma unroll
++                        for (int e = 0; e < 16; ++e) af[i][e] = pa[e];
++                    }
++                    #pragma unroll
++                    for (int j = 0; j < 2; ++j) {
++                        const f16_t * pb = &smem_b[(wn + j * 16 + lane_row) * SB + kk];
++                        #pragma unroll
++                        for (int e = 0; e < 16; ++e) bf[j][e] = pb[e];
++                    }
++                    #pragma unroll
++                    for (int i = 0; i < 2; ++i)
++                        #pragma unroll
++                        for (int j = 0; j < 2; ++j)
++                            c_acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
++                                af[i], bf[j], c_acc[i][j]);
++                }
++                __syncthreads();
++            }
++        }
++    }
++
++    #pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        #pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const int n_out = bn + wn + j * 16 + lane_row;
++            if (n_out < hw) {
++                #pragma unroll
++                for (int e = 0; e < 8; ++e) {
++                    const int m_out = bm + wm + i * 16 + (e * 2 + lane_grp);
++                    y_nchw[int64_t(m_out) * hw + n_out] = c_acc[i][j][e];
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(x_nhwc, w_okc, y_nchw, ih, iw, oh, ow, py, px, ic);
++#endif
++}
++
++static bool conv2d_rdna3_try_v9(
++    ggml_backend_cuda_context & ctx,
++    const float * x,
++    const half * w,
++    float * y,
++    const conv_params & P,
++    cudaStream_t st) {
++    static const bool enabled = []() -> bool {
++        const char * env = std::getenv("GGML_HIP_CONV2D_V9");
++        return !(env && env[0] == '0' && env[1] == '\0');
++    }();
++    if (!enabled) return false;
++    const auto & device = ggml_cuda_info().devices[ctx.device];
++    if (!GGML_CUDA_CC_IS_RDNA3(device.cc)) return false;
++    if (P.KW != 3 || P.KH != 3 || P.ST_X != 1 || P.ST_Y != 1 || P.DL_X != 1 || P.DL_Y != 1) return false;
++    if (P.PD_X < 0 || P.PD_Y < 0) return false;
++    if (P.IC < 64 || (P.IC % 64) != 0 || P.OC < 64 || (P.OC % 64) != 0 || (P.OC / 64) > 65535) return false;
++
++    const int64_t n_in  = P.IH * P.IW;
++    const int64_t n_out = P.OH * P.OW;
++    if (n_in <= 0 || n_out <= 0 || n_out > (65535LL * 64LL)) return false;
++
++    ggml_cuda_pool_alloc<half> x_nhwc(ctx.pool(), size_t(n_in * P.IC));
++    ggml_cuda_pool_alloc<half> w_okc(ctx.pool(), size_t(P.OC * P.IC * 9));
++
++    {
++        const dim3 wg(unsigned(P.OC), unsigned(P.IC / 32));
++        conv2d_rdna3_w_oik9_to_ok9i_f16<<<wg, dim3(32, 8), 0, st>>>(w, w_okc.get(), P.IC);
++    }
++
++    const bool no_pad = (P.PD_Y == 0 && P.PD_X == 0 && P.IH >= P.OH + 2 && P.IW >= P.OW + 2);
++    const dim3 tg(unsigned((n_in + 31) / 32), unsigned(P.IC / 32));
++    const dim3 kg(unsigned((n_out + 63) / 64), unsigned(P.OC / 64));
++
++    for (int64_t b = 0; b < P.B; ++b) {
++        const float * x_b = x + b * P.IC * n_in;
++        float *       y_b = y + b * P.OC * n_out;
++        conv2d_rdna3_nchw_f32_to_nhwc_f16<<<tg, dim3(32, 8), 0, st>>>(x_b, x_nhwc.get(), P.IC, n_in);
++        if (n_out < 32768) {
++            if (no_pad) {
++                conv2d_rdna3_wmma_f16_nchw_kernel<32, true><<<kg, 128, 0, st>>>(
++                    x_nhwc.get(), w_okc.get(), y_b, int(P.IH), int(P.IW), int(P.OH), int(P.OW), int(P.PD_Y), int(P.PD_X), int(P.IC));
++            } else {
++                conv2d_rdna3_wmma_f16_nchw_kernel<32, false><<<kg, 128, 0, st>>>(
++                    x_nhwc.get(), w_okc.get(), y_b, int(P.IH), int(P.IW), int(P.OH), int(P.OW), int(P.PD_Y), int(P.PD_X), int(P.IC));
++            }
++        } else {
++            if (no_pad) {
++                conv2d_rdna3_wmma_f16_nchw_kernel<64, true><<<kg, 128, 0, st>>>(
++                    x_nhwc.get(), w_okc.get(), y_b, int(P.IH), int(P.IW), int(P.OH), int(P.OW), int(P.PD_Y), int(P.PD_X), int(P.IC));
++            } else {
++                conv2d_rdna3_wmma_f16_nchw_kernel<64, false><<<kg, 128, 0, st>>>(
++                    x_nhwc.get(), w_okc.get(), y_b, int(P.IH), int(P.IW), int(P.OH), int(P.OW), int(P.PD_Y), int(P.PD_X), int(P.IC));
++            }
++        }
++    }
++    return true;
++}
++#endif // GGML_USE_HIP
++
+ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * kernel = dst->src[0];
+     const ggml_tensor * input  = dst->src[1];
+@@ -371,6 +631,11 @@ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+ 
+     const int64_t total  = B * OC * OH * OW;
+     conv_params   params = { IW, IH, OW, OH, KW, KH, ST_X, ST_Y, PD_X, PD_Y, DL_X, DL_Y, IC, OC, B, total };
++#if defined(GGML_USE_HIP)
++    if (kernel->type == GGML_TYPE_F16 && conv2d_rdna3_try_v9(ctx, X_D, (const half *) K_D, Y_D, params, st)) {
++        return;
++    }
++#endif
+ 
+     const auto & device = ggml_cuda_info().devices[ctx.device];
+     const bool   use_mma =
+diff --git a/src/ggml-cuda/conv3d.cu b/src/ggml-cuda/conv3d.cu
+index 7e4bd57..c14a818 100644
+--- a/src/ggml-cuda/conv3d.cu
++++ b/src/ggml-cuda/conv3d.cu
+@@ -1,6 +1,9 @@
+ #include "conv3d.cuh"
+ #include "convert.cuh"
+ #include "mma.cuh"
++#if defined(GGML_USE_HIP)
++#include <cstdlib>
++#endif
+ 
+ struct conv3d_params {
+     int64_t IW, IH, ID;
+@@ -276,6 +279,381 @@ static void conv3d_launch_implicit_gemm(const half *          input,
+     }
+ }
+ 
++#if defined(GGML_USE_HIP)
++// ---- Custom RDNA3 (gfx1100/gfx1151) Wave32 WMMA 3x3x3 Conv3d Fast Path ----
++// Adapted from our standalone wan-vae-rs RDNA3 kernel (v1/v9):
++//   - Tiled coalesced NCDHW F32 -> NDHWC F16 activation layout conversion (slabbed along OD to cap VRAM <= ~512 MiB)
++//   - Coalesced [OC, IC, 27] -> [OC, 27, IC] F16 weight permute (~0.01-0.15 ms)
++//   - Zero-im2col implicit-GEMM Wave32 WMMA (v_wmma_f32_16x16x16_f16_w32) with nested (kt,kh,kw,ck) loops (zero div/mod)
++//   - Coalesced NCDHW F32 epilogue directly into dst (zero output scratch buffer, zero output transpose!)
++// Toggle rollback with GGML_HIP_CONV3D_V9=0 for exact same-binary A/B + PSNR parity checks.
++
++static __global__ void conv3d_rdna3_ncdhw_f32_to_ndhwc_f16(
++    const float * __restrict__ x,
++    half * __restrict__ x_nhwc,
++    const int64_t ic,
++    const int64_t n_in_full,
++    const int64_t in_z0_pix,
++    const int64_t n_in_slab) {
++    __shared__ half smem[32][33];
++    const int tx = threadIdx.x;
++    const int ty = threadIdx.y;
++    const int64_t p0 = int64_t(blockIdx.x) * 32;
++    const int64_t c0 = int64_t(blockIdx.y) * 32;
++
++    #pragma unroll
++    for (int r = 0; r < 32; r += 8) {
++        const int64_t c = c0 + ty + r;
++        const int64_t p = p0 + tx;
++        smem[ty + r][tx] = (c < ic && p < n_in_slab)
++            ? __float2half(x[c * n_in_full + in_z0_pix + p])
++            : __float2half(0.0f);
++    }
++    __syncthreads();
++
++    #pragma unroll
++    for (int r = 0; r < 32; r += 8) {
++        const int64_t p = p0 + ty + r;
++        const int64_t c = c0 + tx;
++        if (p < n_in_slab && c < ic) {
++            x_nhwc[p * ic + c] = smem[tx][ty + r];
++        }
++    }
++}
++
++static __global__ void conv3d_rdna3_w_oik27_to_ok27i_f16(
++    const half * __restrict__ w,
++    half * __restrict__ w_okc,
++    const int64_t ic) {
++    // One block per (oc, ic_tile of 32). 256 threads = (32, 8).
++    __shared__ half smem[32][28];
++    const int tx = threadIdx.x; // 0..31 (tap 0..26)
++    const int ty = threadIdx.y; // 0..7
++    const int64_t oc  = blockIdx.x;
++    const int64_t c0  = int64_t(blockIdx.y) * 32;
++    const int64_t w_oc_off = oc * ic * 27;
++
++    if (tx < 27) {
++        #pragma unroll
++        for (int r = 0; r < 32; r += 8) {
++            const int64_t c = c0 + ty + r;
++            if (c < ic) {
++                smem[ty + r][tx] = w[w_oc_off + c * 27 + tx];
++            }
++        }
++    }
++    __syncthreads();
++
++    // Write [oc, tap, c] with tx = consecutive c (100% coalesced!)
++    const int64_t c = c0 + tx;
++    if (c < ic) {
++        for (int tap = ty; tap < 27; tap += 8) {
++            w_okc[w_oc_off + int64_t(tap) * ic + c] = smem[tx][tap];
++        }
++    }
++}
++
++template <int BK, bool NO_PAD>
++static __global__ __launch_bounds__(128) void conv3d_rdna3_wmma_f16_ncdhw_kernel(
++    const half * __restrict__ x_nhwc,
++    const half * __restrict__ w_okc,
++    float * __restrict__ y_ncdhw,
++    const int id_slab, const int ih, const int iw,
++    const int od_slab, const int oh, const int ow,
++    const int pz, const int py, const int px,
++    const int ic,
++    const int64_t y_c_stride) {
++#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1151__)
++    using f16_t   = _Float16;
++    using f16x16  = f16_t __attribute__((ext_vector_type(16)));
++    using f32x8   = float __attribute__((ext_vector_type(8)));
++
++    constexpr int BM = 64;
++    constexpr int BN = 64;
++    constexpr int SA = BK + 8;
++    constexpr int SB = BK + 8;
++    constexpr int U4_PER_THR = BK / 16; // 2 for BK=32, 4 for BK=64
++    static_assert(BK == 32 || BK == 64, "BK must be 32 or 64");
++
++    __shared__ f16_t smem_a[BM * SA];
++    __shared__ f16_t smem_b[BN * SB];
++
++    const f16_t * __restrict__ x = reinterpret_cast<const f16_t *>(x_nhwc);
++    const f16_t * __restrict__ w = reinterpret_cast<const f16_t *>(w_okc);
++
++    const int tid  = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const int wm   = (warp >> 1) * 32;
++    const int wn   = (warp & 1) * 32;
++    const int bm   = int(blockIdx.y) * BM;
++    const int bn   = int(blockIdx.x) * BN;
++
++    const int hw     = oh * ow;
++    const int n_slab = od_slab * hw;
++    const int64_t k_tot = int64_t(27) * ic;
++
++    const int row = tid >> 1;                // 0..63
++    const int col = (tid & 1) * (BK / 2);    // 0 or BK/2
++    const int co_g = bm + row;
++    const int pix  = bn + row;
++    const bool pix_ok = (pix < n_slab);
++
++    int oz = 0, oy = 0, ox = 0;
++    if (pix_ok) {
++        oz = pix / hw;
++        const int rem = pix - oz * hw;
++        oy = rem / ow;
++        ox = rem - oy * ow;
++    }
++
++    f32x8 c_acc[2][2];
++    #pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        #pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            c_acc[i][j] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
++        }
++    }
++
++    const int lane_row = lane & 15;
++    const int lane_grp = lane >> 4;
++    const uint4 zero4  = {0u, 0u, 0u, 0u};
++
++    for (int kt = 0; kt < 3; ++kt) {
++        const int iz = oz + kt - pz;
++        const bool t_ok = NO_PAD ? pix_ok : (pix_ok && iz >= 0 && iz < id_slab);
++        for (int kh = 0; kh < 3; ++kh) {
++            const int iy = oy + kh - py;
++            const bool th_ok = NO_PAD ? pix_ok : (t_ok && iy >= 0 && iy < ih);
++            for (int kw = 0; kw < 3; ++kw) {
++                const int ix = ox + kw - px;
++                const bool b_in = NO_PAD ? pix_ok : (th_ok && ix >= 0 && ix < iw);
++                const int tap = (kt * 3 + kh) * 3 + kw;
++                const f16_t * wb = w + int64_t(co_g) * k_tot + int64_t(tap) * ic + col;
++                const f16_t * xb = b_in
++                    ? (x + ((int64_t(iz) * ih + iy) * iw + ix) * ic + col)
++                    : nullptr;
++
++                for (int ck = 0; ck < ic; ck += BK) {
++                    const uint4 * wp = reinterpret_cast<const uint4 *>(wb + ck);
++                    uint4 * sa = reinterpret_cast<uint4 *>(&smem_a[row * SA + col]);
++                    #pragma unroll
++                    for (int u = 0; u < U4_PER_THR; ++u) {
++                        sa[u] = wp[u];
++                    }
++
++                    uint4 * sb = reinterpret_cast<uint4 *>(&smem_b[row * SB + col]);
++                    if (b_in) {
++                        const uint4 * xp = reinterpret_cast<const uint4 *>(xb + ck);
++                        #pragma unroll
++                        for (int u = 0; u < U4_PER_THR; ++u) {
++                            sb[u] = xp[u];
++                        }
++                    } else {
++                        #pragma unroll
++                        for (int u = 0; u < U4_PER_THR; ++u) {
++                            sb[u] = zero4;
++                        }
++                    }
++                    __syncthreads();
++
++                    #pragma unroll
++                    for (int kk = 0; kk < BK; kk += 16) {
++                        f16x16 af[2], bf[2];
++                        #pragma unroll
++                        for (int i = 0; i < 2; ++i) {
++                            const f16_t * pa = &smem_a[(wm + i * 16 + lane_row) * SA + kk];
++                            #pragma unroll
++                            for (int e = 0; e < 16; ++e) {
++                                af[i][e] = pa[e];
++                            }
++                        }
++                        #pragma unroll
++                        for (int j = 0; j < 2; ++j) {
++                            const f16_t * pb = &smem_b[(wn + j * 16 + lane_row) * SB + kk];
++                            #pragma unroll
++                            for (int e = 0; e < 16; ++e) {
++                                bf[j][e] = pb[e];
++                            }
++                        }
++                        #pragma unroll
++                        for (int i = 0; i < 2; ++i) {
++                            #pragma unroll
++                            for (int j = 0; j < 2; ++j) {
++                                c_acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
++                                    af[i], bf[j], c_acc[i][j]);
++                            }
++                        }
++                    }
++                    __syncthreads();
++                }
++            }
++        }
++    }
++
++    // Coalesced NCDHW F32 epilogue: lanes 0..15 write 16 consecutive pixels!
++    #pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        #pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const int n_out = bn + wn + j * 16 + lane_row;
++            if (n_out < n_slab) {
++                #pragma unroll
++                for (int e = 0; e < 8; ++e) {
++                    const int m_out = bm + wm + i * 16 + (e * 2 + lane_grp);
++                    y_ncdhw[int64_t(m_out) * y_c_stride + n_out] = c_acc[i][j][e];
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(x_nhwc, w_okc, y_ncdhw, id_slab, ih, iw, od_slab, oh, ow, pz, py, px, ic, y_c_stride);
++#endif
++}
++
++static bool conv3d_rdna3_v9_enabled() {
++    static const int enabled = []() -> int {
++        const char * env = std::getenv("GGML_HIP_CONV3D_V9");
++        return (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
++    }();
++    return enabled != 0;
++}
++
++static bool conv3d_rdna3_try_v9(
++    ggml_backend_cuda_context & ctx,
++    const float * x,
++    const half * w,
++    float * y,
++    const conv3d_params & P,
++    cudaStream_t stream) {
++    if (!conv3d_rdna3_v9_enabled()) {
++        return false;
++    }
++    const auto & device = ggml_cuda_info().devices[ctx.device];
++    if (!GGML_CUDA_CC_IS_RDNA3(device.cc)) {
++        return false;
++    }
++    if (P.KW != 3 || P.KH != 3 || P.KD != 3) {
++        return false;
++    }
++    if (P.ST_X != 1 || P.ST_Y != 1 || P.ST_Z != 1 || P.DL_X != 1 || P.DL_Y != 1 || P.DL_Z != 1) {
++        return false;
++    }
++    if (P.PD_X < 0 || P.PD_Y < 0 || P.PD_Z < 0) {
++        return false;
++    }
++    if (P.IC < 64 || (P.IC % 64) != 0 || P.OC < 64 || (P.OC % 64) != 0 || (P.OC / 64) > 65535) {
++        return false;
++    }
++    const int64_t hw_in   = P.IH * P.IW;
++    const int64_t hw_out  = P.OH * P.OW;
++    const int64_t n_in_b  = P.ID * hw_in;
++    const int64_t n_out_b = P.OD * hw_out;
++    if (n_out_b <= 0 || n_in_b <= 0) {
++        return false;
++    }
++    // Note: kernel indexes a slab by int pix <= INT_MAX; slabbing keeps it tiny too.
++    const int64_t bytes_per_in_slice = hw_in * P.IC * int64_t(sizeof(half));
++    const int64_t target_scratch     = 768LL << 20; // <= ~768 MiB peak activation scratch (fits 4-frame up3 512->256 slab cleanly)
++    int64_t max_id_slab = std::max(int64_t(3), target_scratch / std::max(int64_t(1), bytes_per_in_slice));
++    int64_t od_chunk    = std::max(int64_t(1), std::min(P.OD, max_id_slab - 2));
++    // Also keep slab pixel count well within 32-bit grid/int limits.
++    while (od_chunk > 1 && od_chunk * hw_out > (65535LL * 64LL)) {
++        od_chunk /= 2;
++    }
++    if (od_chunk * hw_out > (65535LL * 64LL)) {
++        return false;
++    }
++
++    const int64_t max_in_elems = std::min(P.ID, od_chunk + 2) * hw_in * P.IC;
++    const int64_t w_elems      = P.OC * P.IC * 27;
++
++    ggml_cuda_pool_alloc<half> x_nhwc(ctx.pool(), size_t(max_in_elems));
++    ggml_cuda_pool_alloc<half> w_okc(ctx.pool(), size_t(w_elems));
++
++    // Permute weights [OC, IC, 27] -> [OC, 27, IC]
++    {
++        const dim3 wg(unsigned(P.OC), unsigned(P.IC / 32));
++        const dim3 wb(32, 8);
++        conv3d_rdna3_w_oik27_to_ok27i_f16<<<wg, wb, 0, stream>>>(w, w_okc.get(), P.IC);
++    }
++
++    static const bool dbg = std::getenv("GGML_HIP_CONV3D_DEBUG") != nullptr;
++    if (dbg) {
++        std::fprintf(stderr, "[conv3d_rdna3_v9] IN=%lldx%lldx%lld OUT=%lldx%lldx%lld IC=%lld OC=%lld B=%lld PD=%lld,%lld,%lld od_chunk=%lld\n",
++            (long long)P.ID, (long long)P.IH, (long long)P.IW,
++            (long long)P.OD, (long long)P.OH, (long long)P.OW,
++            (long long)P.IC, (long long)P.OC, (long long)P.B,
++            (long long)P.PD_Z, (long long)P.PD_Y, (long long)P.PD_X,
++            (long long)od_chunk);
++    }
++
++    for (int64_t b = 0; b < P.B; ++b) {
++        const float * x_b = x + b * P.IC * n_in_b;
++        float *       y_b = y + b * P.OC * n_out_b;
++
++        for (int64_t oz0 = 0; oz0 < P.OD; oz0 += od_chunk) {
++            const int64_t od_slab = std::min(od_chunk, P.OD - oz0);
++            const int64_t iz0     = std::max(int64_t(0), oz0 - P.PD_Z);
++            const int64_t iz1     = std::min(P.ID, oz0 + od_slab + 2 - P.PD_Z);
++            const int64_t id_slab = iz1 - iz0;
++            const int     pz_slab = int(P.PD_Z - oz0 + iz0);
++            const int64_t n_in_s  = id_slab * hw_in;
++            const int64_t n_out_s = od_slab * hw_out;
++
++            // Tiled coalesced NCDHW F32 -> NDHWC F16 for this slab
++            {
++                const dim3 tg(unsigned((n_in_s + 31) / 32), unsigned(P.IC / 32));
++                const dim3 tb(32, 8);
++                conv3d_rdna3_ncdhw_f32_to_ndhwc_f16<<<tg, tb, 0, stream>>>(
++                    x_b, x_nhwc.get(), P.IC, n_in_b, iz0 * hw_in, n_in_s);
++            }
++
++            const bool no_pad = (pz_slab == 0 && P.PD_Y == 0 && P.PD_X == 0 &&
++                                 id_slab >= od_slab + 2 && P.IH >= P.OH + 2 && P.IW >= P.OW + 2);
++            const dim3 kg(unsigned((n_out_s + 63) / 64), unsigned(P.OC / 64));
++            float * y_slab = y_b + oz0 * hw_out;
++
++            if (n_out_s < 32768) {
++                if (no_pad) {
++                    conv3d_rdna3_wmma_f16_ncdhw_kernel<32, true><<<kg, 128, 0, stream>>>(
++                        x_nhwc.get(), w_okc.get(), y_slab,
++                        int(id_slab), int(P.IH), int(P.IW),
++                        int(od_slab), int(P.OH), int(P.OW),
++                        pz_slab, int(P.PD_Y), int(P.PD_X),
++                        int(P.IC), n_out_b);
++                } else {
++                    conv3d_rdna3_wmma_f16_ncdhw_kernel<32, false><<<kg, 128, 0, stream>>>(
++                        x_nhwc.get(), w_okc.get(), y_slab,
++                        int(id_slab), int(P.IH), int(P.IW),
++                        int(od_slab), int(P.OH), int(P.OW),
++                        pz_slab, int(P.PD_Y), int(P.PD_X),
++                        int(P.IC), n_out_b);
++                }
++            } else {
++                if (no_pad) {
++                    conv3d_rdna3_wmma_f16_ncdhw_kernel<64, true><<<kg, 128, 0, stream>>>(
++                        x_nhwc.get(), w_okc.get(), y_slab,
++                        int(id_slab), int(P.IH), int(P.IW),
++                        int(od_slab), int(P.OH), int(P.OW),
++                        pz_slab, int(P.PD_Y), int(P.PD_X),
++                        int(P.IC), n_out_b);
++                } else {
++                    conv3d_rdna3_wmma_f16_ncdhw_kernel<64, false><<<kg, 128, 0, stream>>>(
++                        x_nhwc.get(), w_okc.get(), y_slab,
++                        int(id_slab), int(P.IH), int(P.IW),
++                        int(od_slab), int(P.OH), int(P.OW),
++                        pz_slab, int(P.PD_Y), int(P.PD_X),
++                        int(P.IC), n_out_b);
++                }
++            }
++        }
++    }
++    return true;
++}
++#endif // GGML_USE_HIP
++
+ void ggml_cuda_op_conv3d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * kernel = dst->src[0];
+     const ggml_tensor * input  = dst->src[1];
+@@ -297,6 +675,11 @@ void ggml_cuda_op_conv3d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const half *        w      = (const half *) kernel->data;
+     float *             y      = (float *) dst->data;
+     cudaStream_t        stream = ctx.stream();
++#if defined(GGML_USE_HIP)
++    if (kernel->type == GGML_TYPE_F16 && conv3d_rdna3_try_v9(ctx, x, w, y, params, stream)) {
++        return;
++    }
++#endif
+     const auto &        device = ggml_cuda_info().devices[ctx.device];
+     const bool          use_mma =
+         turing_mma_available(device.cc) || amd_wmma_available(device.cc) || amd_mfma_available(device.cc);
+diff --git a/src/ggml-cuda/cpy.cu b/src/ggml-cuda/cpy.cu
+index 688ecd0..86e6467 100644
+--- a/src/ggml-cuda/cpy.cu
++++ b/src/ggml-cuda/cpy.cu
+@@ -2,6 +2,7 @@
+ #include "dequantize.cuh"
+ #include "cpy-utils.cuh"
+ #include "fp8.cuh"
++#include <cstdlib>
+ #if defined(GGML_USE_MUSA) && defined(GGML_MUSA_MUDNN_COPY)
+ #include "ggml-musa/mudnn.cuh"
+ #endif // GGML_USE_MUSA && GGML_MUSA_MUDNN_COPY
+@@ -427,6 +428,165 @@ static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tens
+     return spitch >= width && dpitch >= width;
+ }
+ 
++// ---- Fast F32 contiguous-inner-block and 32x32 shared-memory tiled transpose for 4D permutes ----
++static __global__ void cpy_f32_inner_contig_4d(
++    const float * __restrict__ src,
++    float * __restrict__ dst,
++    const int64_t inner,
++    const int64_t n1, const int64_t n2, const int64_t n3,
++    const int64_t s1, const int64_t s2, const int64_t s3) {
++    const int64_t row = blockIdx.x;
++    const int64_t i3  = row / (n1 * n2);
++    const int64_t rem = row - i3 * (n1 * n2);
++    const int64_t i2  = rem / n1;
++    const int64_t i1  = rem - i2 * n1;
++    const float * sp  = src + i1 * s1 + i2 * s2 + i3 * s3;
++    float *       dp  = dst + row * inner;
++
++    const bool vec4 = ((inner & 3) == 0) &&
++                      ((reinterpret_cast<uintptr_t>(sp) & 15) == 0) &&
++                      ((reinterpret_cast<uintptr_t>(dp) & 15) == 0);
++    if (vec4) {
++        const int64_t inner4 = inner >> 2;
++        const float4 * sp4 = reinterpret_cast<const float4 *>(sp);
++        float4 *       dp4 = reinterpret_cast<float4 *>(dp);
++        for (int64_t j = threadIdx.x; j < inner4; j += blockDim.x) {
++            dp4[j] = sp4[j];
++        }
++    } else {
++        for (int64_t j = threadIdx.x; j < inner; j += blockDim.x) {
++            dp[j] = sp[j];
++        }
++    }
++}
++
++static __global__ void cpy_f32_tiled_transpose_batched(
++    const float * __restrict__ src,
++    float * __restrict__ dst,
++    const int64_t M, // dst contiguous dim (src stride = N)
++    const int64_t N, // src contiguous dim (dst stride = M)
++    const int64_t B) {
++    // src shape [B, M, N] row-major (contiguous along N)
++    // dst shape [B, N, M] row-major (contiguous along M)
++    __shared__ float tile[32][33];
++    const int tx = threadIdx.x;
++    const int ty = threadIdx.y;
++    const int64_t b = blockIdx.z;
++    if (b >= B) return;
++    const float * sb = src + b * M * N;
++    float *       db = dst + b * M * N;
++
++    const int64_t n0 = int64_t(blockIdx.x) * 32;
++    const int64_t m0 = int64_t(blockIdx.y) * 32;
++
++    // Coalesced load along N (tx)
++    #pragma unroll
++    for (int r = 0; r < 32; r += 8) {
++        const int64_t m = m0 + ty + r;
++        const int64_t n = n0 + tx;
++        if (m < M && n < N) {
++            tile[ty + r][tx] = sb[m * N + n];
++        }
++    }
++    __syncthreads();
++
++    // Coalesced store along M (tx)
++    #pragma unroll
++    for (int r = 0; r < 32; r += 8) {
++        const int64_t n = n0 + ty + r;
++        const int64_t m = m0 + tx;
++        if (n < N && m < M) {
++            db[n * M + m] = tile[tx][ty + r];
++        }
++    }
++}
++
++static bool ggml_cuda_cpy_f32_fast_permute(
++    const ggml_tensor * src0,
++    ggml_tensor * src1,
++    cudaStream_t stream) {
++    static const bool enabled = []() -> bool {
++        const char * env = std::getenv("GGML_HIP_CPY_FAST");
++        return !(env && env[0] == '0' && env[1] == '\0');
++    }();
++    if (!enabled) return false;
++    if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32) return false;
++    if (!ggml_are_same_shape(src0, src1) || !ggml_is_contiguous(src1)) return false;
++    if (src0->nb[0] <= 0 || src0->nb[1] <= 0 || src0->nb[2] <= 0 || src0->nb[3] <= 0) return false;
++    for (int d = 0; d < 4; ++d) {
++        if ((src0->nb[d] & 3) != 0) return false;
++    }
++    const int64_t * ne = src0->ne;
++    const int64_t s[4] = {
++        int64_t(src0->nb[0] / 4),
++        int64_t(src0->nb[1] / 4),
++        int64_t(src0->nb[2] / 4),
++        int64_t(src0->nb[3] / 4),
++    };
++
++    // Case A: contiguous prefix [0..k-1] with k >= 1 (e.g. permute(0,1,3,2), permute(0,2,1,3))
++    {
++        int k = 0;
++        int64_t inner = 1;
++        while (k < 4 && s[k] == inner) {
++            inner *= ne[k];
++            ++k;
++        }
++        if (k >= 1 && k < 4 && inner >= 32) {
++            const int64_t n1 = (k <= 1) ? ne[1] : 1;
++            const int64_t n2 = (k <= 2) ? ne[2] : 1;
++            const int64_t n3 = (k <= 3) ? ne[3] : 1;
++            const int64_t s1 = (k <= 1) ? s[1] : 0;
++            const int64_t s2 = (k <= 2) ? s[2] : 0;
++            const int64_t s3 = (k <= 3) ? s[3] : 0;
++            const int64_t rows = n1 * n2 * n3;
++            if (rows > 0 && rows <= INT_MAX) {
++                const int thr = inner >= 1024 ? 256 : 128;
++                cpy_f32_inner_contig_4d<<<unsigned(rows), thr, 0, stream>>>(
++                    static_cast<const float *>(src0->data),
++                    static_cast<float *>(src1->data),
++                    inner, n1, n2, n3, s1, s2, s3);
++                return true;
++            }
++        }
++    }
++
++    // Case B: batched 2D transpose [B, M, N] -> [B, N, M] (e.g. permute(3,0,1,2) and permute(1,2,3,0)!)
++    for (int end = 2; end <= 4; ++end) {
++        // Outer dims [end..3] must be contiguous starting at M*N (or ne[d]==1).
++        for (int mid = 1; mid < end; ++mid) {
++            int64_t N = 1;
++            bool ok = true;
++            for (int d = mid; d < end; ++d) {
++                if (ne[d] > 1 && s[d] != N) { ok = false; break; }
++                N *= ne[d];
++            }
++            if (!ok) continue;
++            int64_t M = 1;
++            for (int d = 0; d < mid; ++d) {
++                if (ne[d] > 1 && s[d] != M * N) { ok = false; break; }
++                M *= ne[d];
++            }
++            if (!ok) continue;
++            int64_t B = 1;
++            for (int d = end; d < 4; ++d) {
++                if (ne[d] > 1 && s[d] != B * M * N) { ok = false; break; }
++                B *= ne[d];
++            }
++            if (!ok || M < 2 || N < 2 || B <= 0 || B > 65535) continue;
++            const int64_t gx = (N + 31) / 32;
++            const int64_t gy = (M + 31) / 32;
++            if (gx > 65535 || gy > 65535) continue;
++            cpy_f32_tiled_transpose_batched<<<dim3(unsigned(gx), unsigned(gy), unsigned(B)), dim3(32, 8), 0, stream>>>(
++                static_cast<const float *>(src0->data),
++                static_cast<float *>(src1->data),
++                M, N, B);
++            return true;
++        }
++    }
++    return false;
++}
++
+ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * src1) {
+     const int64_t ne = ggml_nelements(src0);
+     GGML_ASSERT(ne == ggml_nelements(src1));
+@@ -546,6 +706,9 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
+                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+         }
+     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) {
++        if (ggml_cuda_cpy_f32_fast_permute(src0, src1, main_stream)) {
++            return;
++        }
+         if (can_be_transposed) {
+             ggml_cpy_scalar_cuda<float, float, true>
+                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);

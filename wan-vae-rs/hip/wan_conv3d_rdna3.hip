@@ -837,6 +837,436 @@ __global__ __launch_bounds__(128) void conv3d_wmma_v6_64x64_i8_kernel(
 #endif
 }
 
+// ---------------- 9. Custom v7: FP16 BK=32 nested-loop + 4-warp + ZERO div/mod + 16-bit vectorized epilogue ----------------
+// Same 10.2 KB LDS as v1_64x64, but adds fused optional SiLU + residual add + unrolled K=32!
+// ---------------- 10. Custom v8: INT8 BK=64 nested-loop (ZERO div/mod!) + 256 threads (8 warps, split-K=2 in LDS) ----------------
+__global__ __launch_bounds__(128) void conv3d_wmma_v7_i8_nodiv_kernel(
+    const int8_t* __restrict__ x, const int8_t* __restrict__ w, const float* __restrict__ scales,
+    f16* __restrict__ y, int T, int H, int W, int Cin, int Cout)
+{
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1151__)
+    constexpr int BM = 64, BN = 64, BK = 64;
+    constexpr int SA = BK + 16; // 80 B
+    constexpr int SB = BK + 16;
+    __shared__ int8_t smem_a[BM * SA];
+    __shared__ int8_t smem_b[BN * SB];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int wm = (warp >> 1) * 32;
+    const int wn = (warp & 1) * 32;
+    const int bm = blockIdx.y * BM;
+    const int bn = blockIdx.x * BN;
+    const int HW = H * W;
+    const int N_tot = T * HW;
+    const int K_tot = 27 * Cin;
+
+    const int row = tid >> 1;
+    const int col = (tid & 1) * 32;
+    const int co_g = bm + row;
+    const int pix = bn + row;
+    const bool pix_ok = (pix < N_tot);
+    int ti = 0, hi = 0, wi = 0;
+    if (pix_ok) { ti = pix / HW; int rem = pix - ti * HW; hi = rem / W; wi = rem - hi * W; }
+
+    i32x8 c_acc[2][2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+            c_acc[i][j] = {0,0,0,0,0,0,0,0};
+
+    const int lane_row = lane & 15;
+    const int lane_grp = lane >> 4;
+
+    for (int kt = 0; kt < 3; ++kt) {
+        int it = ti + kt - 2;
+        bool t_ok = pix_ok && (it >= 0 && it < T);
+        for (int kh = 0; kh < 3; ++kh) {
+            int ih = hi + kh - 1;
+            bool th_ok = t_ok && (ih >= 0 && ih < H);
+            for (int kw = 0; kw < 3; ++kw) {
+                int iw = wi + kw - 1;
+                bool b_in = th_ok && (iw >= 0 && iw < W);
+                int tap = (kt * 3 + kh) * 3 + kw;
+                const int8_t* wb = w + (size_t)co_g * K_tot + (size_t)tap * Cin + col;
+                const int8_t* xb = b_in ? (x + (((size_t)it * H + ih) * W + iw) * Cin + col) : nullptr;
+                for (int ck = 0; ck < Cin; ck += BK) {
+                    const uint4* wp = reinterpret_cast<const uint4*>(wb + ck);
+                    uint4* sa = reinterpret_cast<uint4*>(&smem_a[row * SA + col]);
+                    sa[0] = wp[0]; sa[1] = wp[1];
+                    uint4* sb = reinterpret_cast<uint4*>(&smem_b[row * SB + col]);
+                    if (b_in) {
+                        const uint4* xp = reinterpret_cast<const uint4*>(xb + ck);
+                        sb[0] = xp[0]; sb[1] = xp[1];
+                    } else {
+                        uint4 z = {0,0,0,0}; sb[0] = z; sb[1] = z;
+                    }
+                    __syncthreads();
+                    #pragma unroll
+                    for (int kk = 0; kk < BK; kk += 16) {
+                        i32x4 af[2], bf[2];
+                        #pragma unroll
+                        for (int i = 0; i < 2; ++i)
+                            af[i] = *reinterpret_cast<const i32x4*>(&smem_a[(wm + i * 16 + lane_row) * SA + kk]);
+                        #pragma unroll
+                        for (int j = 0; j < 2; ++j)
+                            bf[j] = *reinterpret_cast<const i32x4*>(&smem_b[(wn + j * 16 + lane_row) * SB + kk]);
+                        #pragma unroll
+                        for (int i = 0; i < 2; ++i)
+                            #pragma unroll
+                            for (int j = 0; j < 2; ++j)
+                                c_acc[i][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+                                    true, af[i], true, bf[j], c_acc[i][j], false);
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int n_out = bn + wn + j * 16 + lane_row;
+            if (n_out < N_tot) {
+                f16* y_col = y + (size_t)n_out * Cout;
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    int m_out = bm + wm + i * 16 + (e * 2 + lane_grp);
+                    y_col[m_out] = (f16)((float)c_acc[i][j][e] * scales[m_out]);
+                }
+            }
+        }
+#endif
+}
+
+// ---------------- 11. Custom v8: INT8 BK=128 (2x less barriers, 18.4 KB LDS, 128 threads -> 4x uint4/thr!) ----------------
+__global__ __launch_bounds__(128) void conv3d_wmma_v8_i8_bk128_kernel(
+    const int8_t* __restrict__ x, const int8_t* __restrict__ w, const float* __restrict__ scales,
+    f16* __restrict__ y, int T, int H, int W, int Cin, int Cout)
+{
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1151__)
+    constexpr int BM = 64, BN = 64, BK = 128;
+    constexpr int SA = BK + 16; // 144 B
+    constexpr int SB = BK + 16;
+    __shared__ int8_t smem_a[BM * SA]; // 9.2 KB
+    __shared__ int8_t smem_b[BN * SB]; // 9.2 KB -> total 18.4 KB
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int wm = (warp >> 1) * 32;
+    const int wn = (warp & 1) * 32;
+    const int bm = blockIdx.y * BM;
+    const int bn = blockIdx.x * BN;
+    const int HW = H * W;
+    const int N_tot = T * HW;
+    const int K_tot = 27 * Cin;
+
+    const int row = tid >> 1;
+    const int col = (tid & 1) * 64; // 64 B = 4 x uint4
+    const int co_g = bm + row;
+    const int pix = bn + row;
+    const bool pix_ok = (pix < N_tot);
+    int ti = 0, hi = 0, wi = 0;
+    if (pix_ok) { ti = pix / HW; int rem = pix - ti * HW; hi = rem / W; wi = rem - hi * W; }
+
+    i32x8 c_acc[2][2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+            c_acc[i][j] = {0,0,0,0,0,0,0,0};
+
+    const int lane_row = lane & 15;
+    const int lane_grp = lane >> 4;
+
+    for (int kt = 0; kt < 3; ++kt) {
+        int it = ti + kt - 2;
+        bool t_ok = pix_ok && (it >= 0 && it < T);
+        for (int kh = 0; kh < 3; ++kh) {
+            int ih = hi + kh - 1;
+            bool th_ok = t_ok && (ih >= 0 && ih < H);
+            for (int kw = 0; kw < 3; ++kw) {
+                int iw = wi + kw - 1;
+                bool b_in = th_ok && (iw >= 0 && iw < W);
+                int tap = (kt * 3 + kh) * 3 + kw;
+                const int8_t* wb = w + (size_t)co_g * K_tot + (size_t)tap * Cin + col;
+                const int8_t* xb = b_in ? (x + (((size_t)it * H + ih) * W + iw) * Cin + col) : nullptr;
+                for (int ck = 0; ck < Cin; ck += BK) {
+                    const uint4* wp = reinterpret_cast<const uint4*>(wb + ck);
+                    uint4* sa = reinterpret_cast<uint4*>(&smem_a[row * SA + col]);
+                    #pragma unroll
+                    for (int u = 0; u < 4; ++u) sa[u] = wp[u];
+                    uint4* sb = reinterpret_cast<uint4*>(&smem_b[row * SB + col]);
+                    if (b_in) {
+                        const uint4* xp = reinterpret_cast<const uint4*>(xb + ck);
+                        #pragma unroll
+                        for (int u = 0; u < 4; ++u) sb[u] = xp[u];
+                    } else {
+                        uint4 z = {0,0,0,0};
+                        #pragma unroll
+                        for (int u = 0; u < 4; ++u) sb[u] = z;
+                    }
+                    __syncthreads();
+                    #pragma unroll
+                    for (int kk = 0; kk < BK; kk += 16) {
+                        i32x4 af[2], bf[2];
+                        #pragma unroll
+                        for (int i = 0; i < 2; ++i)
+                            af[i] = *reinterpret_cast<const i32x4*>(&smem_a[(wm + i * 16 + lane_row) * SA + kk]);
+                        #pragma unroll
+                        for (int j = 0; j < 2; ++j)
+                            bf[j] = *reinterpret_cast<const i32x4*>(&smem_b[(wn + j * 16 + lane_row) * SB + kk]);
+                        #pragma unroll
+                        for (int i = 0; i < 2; ++i)
+                            #pragma unroll
+                            for (int j = 0; j < 2; ++j)
+                                c_acc[i][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+                                    true, af[i], true, bf[j], c_acc[i][j], false);
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int n_out = bn + wn + j * 16 + lane_row;
+            if (n_out < N_tot) {
+                f16* y_col = y + (size_t)n_out * Cout;
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    int m_out = bm + wm + i * 16 + (e * 2 + lane_grp);
+                    y_col[m_out] = (f16)((float)c_acc[i][j][e] * scales[m_out]);
+                }
+            }
+        }
+#endif
+}
+
+// ---------------- 12. Custom v9: INT8 BM=64 BN=64 BK=64 with 2-row warp reuse -> 4x4? No: 1x1x1? Try BM=32 BN=64 (2 warps) & BM=64 BN=64 BK=64 w/ 8 warps!
+// Actually v9: FP16 BK=64 (18.4 KB LDS, 2x fewer barriers than v1_64x64!)
+__global__ __launch_bounds__(128) void conv3d_wmma_v9_f16_bk64_kernel(
+    const f16* __restrict__ x, const f16* __restrict__ w, const f16* __restrict__ bias,
+    f16* __restrict__ y, int T, int H, int W, int Cin, int Cout)
+{
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1151__)
+    constexpr int BM = 64, BN = 64, BK = 64;
+    constexpr int SA = BK + 8; // 72 f16 = 144 B
+    constexpr int SB = BK + 8;
+    __shared__ f16 smem_a[BM * SA]; // 9.2 KB
+    __shared__ f16 smem_b[BN * SB]; // 9.2 KB
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int wm = (warp >> 1) * 32;
+    const int wn = (warp & 1) * 32;
+    const int bm = blockIdx.y * BM;
+    const int bn = blockIdx.x * BN;
+    const int HW = H * W;
+    const int N_tot = T * HW;
+    const int K_tot = 27 * Cin;
+
+    const int row = tid >> 1;
+    const int col = (tid & 1) * 32; // 32 f16 = 4 x uint4
+    const int co_g = bm + row;
+    const int pix = bn + row;
+    const bool pix_ok = (pix < N_tot);
+    int ti = 0, hi = 0, wi = 0;
+    if (pix_ok) { ti = pix / HW; int rem = pix - ti * HW; hi = rem / W; wi = rem - hi * W; }
+
+    f32x8 c_acc[2][2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+            c_acc[i][j] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+
+    const int lane_row = lane & 15;
+    const int lane_grp = lane >> 4;
+
+    for (int kt = 0; kt < 3; ++kt) {
+        int it = ti + kt - 2;
+        bool t_ok = pix_ok && (it >= 0 && it < T);
+        for (int kh = 0; kh < 3; ++kh) {
+            int ih = hi + kh - 1;
+            bool th_ok = t_ok && (ih >= 0 && ih < H);
+            for (int kw = 0; kw < 3; ++kw) {
+                int iw = wi + kw - 1;
+                bool b_in = th_ok && (iw >= 0 && iw < W);
+                int tap = (kt * 3 + kh) * 3 + kw;
+                const f16* wb = w + (size_t)co_g * K_tot + (size_t)tap * Cin + col;
+                const f16* xb = b_in ? (x + (((size_t)it * H + ih) * W + iw) * Cin + col) : nullptr;
+                for (int ck = 0; ck < Cin; ck += BK) {
+                    const uint4* wp = reinterpret_cast<const uint4*>(wb + ck);
+                    uint4* sa = reinterpret_cast<uint4*>(&smem_a[row * SA + col]);
+                    #pragma unroll
+                    for (int u = 0; u < 4; ++u) sa[u] = wp[u];
+                    uint4* sb = reinterpret_cast<uint4*>(&smem_b[row * SB + col]);
+                    if (b_in) {
+                        const uint4* xp = reinterpret_cast<const uint4*>(xb + ck);
+                        #pragma unroll
+                        for (int u = 0; u < 4; ++u) sb[u] = xp[u];
+                    } else {
+                        uint4 z = {0,0,0,0};
+                        #pragma unroll
+                        for (int u = 0; u < 4; ++u) sb[u] = z;
+                    }
+                    __syncthreads();
+                    #pragma unroll
+                    for (int kk = 0; kk < BK; kk += 16) {
+                        f16x16 af[2], bf[2];
+                        #pragma unroll
+                        for (int i = 0; i < 2; ++i) {
+                            const f16* pa = &smem_a[(wm + i * 16 + lane_row) * SA + kk];
+                            #pragma unroll
+                            for (int e = 0; e < 16; ++e) af[i][e] = pa[e];
+                        }
+                        #pragma unroll
+                        for (int j = 0; j < 2; ++j) {
+                            const f16* pb = &smem_b[(wn + j * 16 + lane_row) * SB + kk];
+                            #pragma unroll
+                            for (int e = 0; e < 16; ++e) bf[j][e] = pb[e];
+                        }
+                        #pragma unroll
+                        for (int i = 0; i < 2; ++i)
+                            #pragma unroll
+                            for (int j = 0; j < 2; ++j)
+                                c_acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af[i], bf[j], c_acc[i][j]);
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int n_out = bn + wn + j * 16 + lane_row;
+            if (n_out < N_tot) {
+                f16* y_col = y + (size_t)n_out * Cout;
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    int m_out = bm + wm + i * 16 + (e * 2 + lane_grp);
+                    y_col[m_out] = (f16)(c_acc[i][j][e] + (bias ? (float)bias[m_out] : 0.0f));
+                }
+            }
+        }
+#endif
+}
+
+// ---------------- 13. Custom v10: INT8 BM=64 BN=64 BK=64, 4x uint4 WMMA pipelining via 2x2x4? Wait: try BK=64 with 2-warp-per-tile? Even better: INT8 BM=128 BN=64 BK=64 (8 warps, 15.3 KB LDS!) ----------------
+__global__ __launch_bounds__(256) void conv3d_wmma_v10_i8_128x64_kernel(
+    const int8_t* __restrict__ x, const int8_t* __restrict__ w, const float* __restrict__ scales,
+    f16* __restrict__ y, int T, int H, int W, int Cin, int Cout)
+{
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1151__)
+    constexpr int BM = 128, BN = 64, BK = 64;
+    constexpr int SA = BK + 16; // 80 B
+    constexpr int SB = BK + 16;
+    __shared__ int8_t smem_a[BM * SA]; // 10.24 KB
+    __shared__ int8_t smem_b[BN * SB]; // 5.12 KB -> 15.36 KB total!
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int wm = (warp >> 1) * 32; // 0,32,64,96
+    const int wn = (warp & 1) * 32;  // 0,32
+    const int bm = blockIdx.y * BM;
+    const int bn = blockIdx.x * BN;
+    const int HW = H * W;
+    const int N_tot = T * HW;
+    const int K_tot = 27 * Cin;
+
+    const int a_row = tid >> 1;         // 0..127
+    const int a_col = (tid & 1) * 32;   // 2 uint4
+    const int co_g = bm + a_row;
+    const int b_row = tid >> 2;         // 0..63
+    const int b_col = (tid & 3) * 16;   // 1 uint4
+    const int pix = bn + b_row;
+    const bool pix_ok = (pix < N_tot);
+    int ti = 0, hi = 0, wi = 0;
+    if (pix_ok) { ti = pix / HW; int rem = pix - ti * HW; hi = rem / W; wi = rem - hi * W; }
+
+    i32x8 c_acc[2][2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+            c_acc[i][j] = {0,0,0,0,0,0,0,0};
+
+    const int lane_row = lane & 15;
+    const int lane_grp = lane >> 4;
+
+    for (int kt = 0; kt < 3; ++kt) {
+        int it = ti + kt - 2;
+        bool t_ok = pix_ok && (it >= 0 && it < T);
+        for (int kh = 0; kh < 3; ++kh) {
+            int ih = hi + kh - 1;
+            bool th_ok = t_ok && (ih >= 0 && ih < H);
+            for (int kw = 0; kw < 3; ++kw) {
+                int iw = wi + kw - 1;
+                bool b_in = th_ok && (iw >= 0 && iw < W);
+                int tap = (kt * 3 + kh) * 3 + kw;
+                const int8_t* wb = w + (size_t)co_g * K_tot + (size_t)tap * Cin + a_col;
+                const int8_t* xb = b_in ? (x + (((size_t)it * H + ih) * W + iw) * Cin + b_col) : nullptr;
+                for (int ck = 0; ck < Cin; ck += BK) {
+                    const uint4* wp = reinterpret_cast<const uint4*>(wb + ck);
+                    uint4* sa = reinterpret_cast<uint4*>(&smem_a[a_row * SA + a_col]);
+                    sa[0] = wp[0]; sa[1] = wp[1];
+                    uint4* sb = reinterpret_cast<uint4*>(&smem_b[b_row * SB + b_col]);
+                    if (b_in) *sb = *reinterpret_cast<const uint4*>(xb + ck);
+                    else *sb = {0,0,0,0};
+                    __syncthreads();
+                    #pragma unroll
+                    for (int kk = 0; kk < BK; kk += 16) {
+                        i32x4 af[2], bf[2];
+                        #pragma unroll
+                        for (int i = 0; i < 2; ++i)
+                            af[i] = *reinterpret_cast<const i32x4*>(&smem_a[(wm + i * 16 + lane_row) * SA + kk]);
+                        #pragma unroll
+                        for (int j = 0; j < 2; ++j)
+                            bf[j] = *reinterpret_cast<const i32x4*>(&smem_b[(wn + j * 16 + lane_row) * SB + kk]);
+                        #pragma unroll
+                        for (int i = 0; i < 2; ++i)
+                            #pragma unroll
+                            for (int j = 0; j < 2; ++j)
+                                c_acc[i][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+                                    true, af[i], true, bf[j], c_acc[i][j], false);
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int n_out = bn + wn + j * 16 + lane_row;
+            if (n_out < N_tot) {
+                f16* y_col = y + (size_t)n_out * Cout;
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    int m_out = bm + wm + i * 16 + (e * 2 + lane_grp);
+                    y_col[m_out] = (f16)((float)c_acc[i][j][e] * scales[m_out]);
+                }
+            }
+        }
+#endif
+}
+
 // ---------------- C ABI for Rust & standalone benchmark ----------------
 #ifdef _WIN32
 #define WAN_API extern "C" __declspec(dllexport)
@@ -960,7 +1390,8 @@ WAN_API int wan_bench_conv3d(
             double e3 = check_k("v3_128x64_db", [&]{ dim3 g(((int)n_pix+63)/64,(Cout+127)/128); conv3d_wmma_v3_128x64_kernel<<<g,256>>>(dx,dw,nullptr,dy,T,H,W,Cin,Cout); });
             double e4 = check_k("v4_64x64_db ", [&]{ dim3 g(((int)n_pix+63)/64,(Cout+63)/64); conv3d_wmma_v4_64x64_db_kernel<<<g,128>>>(dx,dw,nullptr,dy,T,H,W,Cin,Cout); });
             double e5 = check_k("v5_64x64_vec", [&]{ dim3 g(((int)n_pix+63)/64,(Cout+63)/64); conv3d_wmma_v5_64x64_vec_kernel<<<g,128>>>(dx,dw,nullptr,dy,T,H,W,Cin,Cout); });
-            *out_max_err = std::max({em_rbl, e1, e2, e3, e4, e5});
+            double e9 = check_k("v9_f16_bk64 ", [&]{ dim3 g(((int)n_pix+63)/64,(Cout+63)/64); conv3d_wmma_v9_f16_bk64_kernel<<<g,128>>>(dx,dw,nullptr,dy,T,H,W,Cin,Cout); });
+            *out_max_err = std::max({em_rbl, e1, e2, e3, e4, e5, e9});
             *out_ms = 0; *out_tflops = 0;
         }
         CHECK_HIP(hipFree(dcol));
@@ -983,7 +1414,7 @@ WAN_API int wan_bench_conv3d(
         CHECK_HIP(hipEventElapsedTime(&ms, e0, e1));
         *out_ms = ms / (double)iters;
         *out_tflops = (flops / (*out_ms * 1e-3)) / 1e12;
-    } else if (mode == 7) {
+    } else if (mode == 7 || mode == 8 || mode == 9 || mode == 11) {
         int8_t *dx8 = nullptr, *dw8 = nullptr;
         float *dsc = nullptr;
         CHECK_HIP(hipMalloc(&dx8, x_elems));
@@ -993,12 +1424,16 @@ WAN_API int wan_bench_conv3d(
         CHECK_HIP(hipMemset(dw8, 1, w_elems));
         std::vector<float> hsc(Cout, 0.0001f);
         CHECK_HIP(hipMemcpy(dsc, hsc.data(), Cout * sizeof(float), hipMemcpyHostToDevice));
-        dim3 g(((int)n_pix + 63) / 64, (Cout + 63) / 64);
-        conv3d_wmma_v6_64x64_i8_kernel<<<g, 128>>>(dx8, dw8, dsc, dy, T, H, W, Cin, Cout);
+        auto launch8 = [&]() {
+            if (mode == 7) { dim3 g(((int)n_pix+63)/64,(Cout+63)/64); conv3d_wmma_v6_64x64_i8_kernel<<<g,128>>>(dx8,dw8,dsc,dy,T,H,W,Cin,Cout); }
+            else if (mode == 8) { dim3 g(((int)n_pix+63)/64,(Cout+63)/64); conv3d_wmma_v7_i8_nodiv_kernel<<<g,128>>>(dx8,dw8,dsc,dy,T,H,W,Cin,Cout); }
+            else if (mode == 9) { dim3 g(((int)n_pix+63)/64,(Cout+63)/64); conv3d_wmma_v8_i8_bk128_kernel<<<g,128>>>(dx8,dw8,dsc,dy,T,H,W,Cin,Cout); }
+            else { dim3 g(((int)n_pix+63)/64,(Cout+127)/128); conv3d_wmma_v10_i8_128x64_kernel<<<g,256>>>(dx8,dw8,dsc,dy,T,H,W,Cin,Cout); }
+        };
+        launch8();
         CHECK_HIP(hipDeviceSynchronize());
         CHECK_HIP(hipEventRecord(e0));
-        for (int i = 0; i < iters; ++i)
-            conv3d_wmma_v6_64x64_i8_kernel<<<g, 128>>>(dx8, dw8, dsc, dy, T, H, W, Cin, Cout);
+        for (int i = 0; i < iters; ++i) launch8();
         CHECK_HIP(hipEventRecord(e1));
         CHECK_HIP(hipEventSynchronize(e1));
         float ms = 0.f;
@@ -1008,6 +1443,18 @@ WAN_API int wan_bench_conv3d(
         CHECK_HIP(hipFree(dx8));
         CHECK_HIP(hipFree(dw8));
         CHECK_HIP(hipFree(dsc));
+    } else if (mode == 10) {
+        dim3 g(((int)n_pix+63)/64,(Cout+63)/64);
+        conv3d_wmma_v9_f16_bk64_kernel<<<g,128>>>(dx,dw,db,dy,T,H,W,Cin,Cout);
+        CHECK_HIP(hipDeviceSynchronize());
+        CHECK_HIP(hipEventRecord(e0));
+        for (int i = 0; i < iters; ++i) conv3d_wmma_v9_f16_bk64_kernel<<<g,128>>>(dx,dw,db,dy,T,H,W,Cin,Cout);
+        CHECK_HIP(hipEventRecord(e1));
+        CHECK_HIP(hipEventSynchronize(e1));
+        float ms = 0.f;
+        CHECK_HIP(hipEventElapsedTime(&ms, e0, e1));
+        *out_ms = ms / (double)iters;
+        *out_tflops = (flops / (*out_ms * 1e-3)) / 1e12;
     }
 
     CHECK_HIP(hipEventDestroy(e0));

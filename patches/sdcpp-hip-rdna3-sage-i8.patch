@@ -1,0 +1,211 @@
+﻿diff --git a/src/core/cuda/hip_i8_gemm.cpp b/src/core/cuda/hip_i8_gemm.cpp
+index c9d724d..48e2b92 100644
+--- a/src/core/cuda/hip_i8_gemm.cpp
++++ b/src/core/cuda/hip_i8_gemm.cpp
+@@ -3,6 +3,7 @@
+ #include <hipblaslt/hipblaslt.h>
+ #include <algorithm>
+ #include <array>
++#include <cstdio>
+ #include <cstdlib>
+ #include <limits>
+ #include <list>
+@@ -24,7 +25,7 @@ namespace sd_hip {
+         hipblasLtMatmulAlgo_t algo{};
+         bool use_lt = false;
+ 
+-        explicit HipLtPlan(GemmShape shape)
++        HipLtPlan(GemmShape shape)
+             : shape(shape) {}
+ 
+         ~HipLtPlan() {
+@@ -47,10 +48,10 @@ namespace sd_hip {
+                    hipblasLtMatrixLayoutCreate(&c, HIP_R_32I, gemm.n, gemm.rows, gemm.n) == HIPBLAS_STATUS_SUCCESS;
+         }
+ 
+-        hipblasStatus_t run(hipblasLtHandle_t handle, const HipI8Gemm& gemm, const hipblasLtMatmulAlgo_t& choice) const {
++        hipblasStatus_t run(hipblasLtHandle_t handle, const HipI8Gemm& gemm, const hipblasLtMatmulAlgo_t& choice, void* ws, size_t ws_bytes) const {
+             const int32_t alpha = 1, beta = 0;
+             return hipblasLtMatmul(handle, op, &alpha, gemm.weight, a, gemm.input, b,
+-                                   &beta, gemm.output, c, gemm.output, c, &choice, nullptr, 0, gemm.stream);
++                                   &beta, gemm.output, c, gemm.output, c, &choice, ws, ws_bytes, gemm.stream);
+         }
+     };
+ 
+@@ -59,20 +60,36 @@ namespace sd_hip {
+         std::mutex mutex;
+         std::map<hipStream_t, hipblasLtHandle_t> handles;
+         std::list<HipLtPlan> plans;
++        void* workspace       = nullptr;
++        size_t workspace_size = 0;
+ 
+         explicit HipLtDevice(int ordinal)
+             : ordinal(ordinal) {}
+ 
+         ~HipLtDevice() {
+-            if (handles.empty())
+-                return;
+             int previous;
+-            if (hipGetDevice(&previous) == hipSuccess && hipSetDevice(ordinal) == hipSuccess) {
++            const bool have_dev = hipGetDevice(&previous) == hipSuccess && hipSetDevice(ordinal) == hipSuccess;
++            if (have_dev) {
+                 for (const auto& entry : handles)
+                     (void)hipblasLtDestroy(entry.second);
++                if (workspace)
++                    (void)hipFree(workspace);
+                 (void)hipSetDevice(previous);
+             }
+         }
++
++        void ensure_workspace(size_t bytes) {
++            if (bytes <= workspace_size)
++                return;
++            if (workspace) {
++                (void)hipFree(workspace);
++                workspace      = nullptr;
++                workspace_size = 0;
++            }
++            if (hipMalloc(&workspace, bytes) == hipSuccess) {
++                workspace_size = bytes;
++            }
++        }
+     };
+ 
+     struct HipGemmTimer {
+@@ -106,16 +123,21 @@ namespace sd_hip {
+         }
+     };
+ 
+-    static hipblasStatus_t tune(int device, hipblasLtHandle_t handle, const HipI8Gemm& gemm, HipLtPlan& plan) {
++    static hipblasStatus_t tune(int device, hipblasLtHandle_t handle, HipLtDevice& state, const HipI8Gemm& gemm, HipLtPlan& plan) {
+         if (!plan.init(gemm))
+             return HIPBLAS_STATUS_SUCCESS;
+ 
++        static const bool allow_ws = []() -> bool {
++            const char* env = std::getenv("SD_HIP_I8_LT_WS");
++            return !(env && env[0] == '0' && env[1] == '\0');
++        }();
++        static const bool dbg_lt = std::getenv("SD_HIP_I8_LT_DEBUG") != nullptr;
++
+         hipblasLtMatmulPreference_t preference = nullptr;
+         if (hipblasLtMatmulPreferenceCreate(&preference) != HIPBLAS_STATUS_SUCCESS)
+             return HIPBLAS_STATUS_SUCCESS;
+-        // A zero-workspace kernel can use the existing ggml accumulator buffer.
+-        constexpr uint64_t workspace = 0;
+-        std::array<hipblasLtMatmulHeuristicResult_t, 8> choices{};
++        const uint64_t workspace = allow_ws ? (32ull << 20) : 0ull;
++        std::array<hipblasLtMatmulHeuristicResult_t, 64> choices{};
+         int count = 0;
+         if (hipblasLtMatmulPreferenceSetAttribute(preference, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace, sizeof(workspace)) == HIPBLAS_STATUS_SUCCESS) {
+             const auto status = hipblasLtMatmulAlgoGetHeuristic(handle, plan.op, plan.a, plan.b, plan.c, plan.c,
+@@ -127,6 +149,12 @@ namespace sd_hip {
+         if (count == 0)
+             return HIPBLAS_STATUS_SUCCESS;
+ 
++        if (allow_ws) {
++            state.ensure_workspace(size_t(workspace));
++        }
++        void* const ws_ptr    = allow_ws ? state.workspace : nullptr;
++        const size_t ws_limit = allow_ws ? state.workspace_size : 0;
++
+         HipGemmTimer timer;
+         if (hipEventCreate(&timer.start) != hipSuccess || hipEventCreate(&timer.end) != hipSuccess)
+             return HIPBLAS_STATUS_SUCCESS;
+@@ -143,15 +171,18 @@ namespace sd_hip {
+             return blas_status;
+         }
+ 
+-        float best = blas_unsupported ? std::numeric_limits<float>::infinity() : baseline * 0.95f;
++        float best = blas_unsupported ? std::numeric_limits<float>::infinity() : baseline * 0.98f;
++        int best_idx = -1;
+         for (int i = 0; i < count; ++i) {
+             const auto& candidate = choices[i];
+-            if (candidate.state != HIPBLAS_STATUS_SUCCESS || candidate.workspaceSize != 0)
++            if (candidate.state != HIPBLAS_STATUS_SUCCESS || candidate.workspaceSize > ws_limit)
+                 continue;
+-            auto status = plan.run(handle, gemm, candidate.algo);
++            const size_t cand_ws = candidate.workspaceSize;
++            void* const cand_ptr = cand_ws > 0 ? ws_ptr : nullptr;
++            auto status = plan.run(handle, gemm, candidate.algo, cand_ptr, cand_ws);
+             float ms    = 0.f;
+             if (status == HIPBLAS_STATUS_SUCCESS) {
+-                ms = timer.measure(gemm.stream, [&] { return status = plan.run(handle, gemm, candidate.algo); });
++                ms = timer.measure(gemm.stream, [&] { return status = plan.run(handle, gemm, candidate.algo, cand_ptr, cand_ws); });
+                 if (timer.sync_error != hipSuccess)
+                     return HIPBLAS_STATUS_EXECUTION_FAILED;
+             }
+@@ -161,10 +192,16 @@ namespace sd_hip {
+                 return status;
+             if (ms > 0.f && ms < best) {
+                 best        = ms;
++                best_idx    = i;
+                 plan.algo   = candidate.algo;
+                 plan.use_lt = true;
+             }
+         }
++        if (dbg_lt) {
++            std::fprintf(stderr, "[hip_i8_lt] %dx%dx%d candidates=%d base=%.3fms best=%.3fms idx=%d use_lt=%d ws=%zu\n",
++                gemm.n, gemm.rows, gemm.k, count, baseline, best, best_idx, int(plan.use_lt),
++                best_idx >= 0 ? choices[best_idx].workspaceSize : size_t(0));
++        }
+         if (plan.use_lt) {
+             if (blas_unsupported) {
+                 LOG_VERBOSE("hipBLASLt INT8 GEMM %d x %d x %d on HIP device %d: %.3f ms (hipBLAS unsupported)",
+@@ -224,7 +261,7 @@ namespace sd_hip {
+         if (needs_tuning) {
+             state.plans.emplace_front(shape);
+             plan = state.plans.begin();
+-            const auto status = tune(device, handle, gemm, *plan);
++            const auto status = tune(device, handle, state, gemm, *plan);
+             if (status != HIPBLAS_STATUS_SUCCESS) {
+                 state.plans.erase(plan);
+                 return status;
+@@ -234,7 +271,7 @@ namespace sd_hip {
+             if (!plan->use_lt)
+                 return HIPBLAS_STATUS_NOT_SUPPORTED;
+         }
+-        const auto status = plan->run(handle, gemm, plan->algo);
++        const auto status = plan->run(handle, gemm, plan->algo, state.workspace, state.workspace_size);
+         if (hip_i8_gemm_unsupported(status))
+             plan->use_lt = false;
+         return status;
+diff --git a/src/core/cuda/hip_sage_kernels.cuh b/src/core/cuda/hip_sage_kernels.cuh
+index 7b09c4f..01b6fd6 100644
+--- a/src/core/cuda/hip_sage_kernels.cuh
++++ b/src/core/cuda/hip_sage_kernels.cuh
+@@ -239,8 +239,9 @@ namespace sd_hip::sage {
+ 
+     template <int D, Kernel Mode>
+     static __global__ __launch_bounds__(128) void attention(Problem p, Workspace w, int nq, int nk) {
+-        // FP16 V fragments take twice as many registers as packed FP8/INT8.
+-        constexpr int tiles     = Mode == Kernel::FP16 && D == 128 ? 2 : 4;
++        // RDNA3 (replicate=true) doubles fragment VGPRs; T=2 at FP16 D=128 spills VGPRs (~24 TFLOPS),
++        // while T=1 eliminates spills and hits ~84 TFLOPS (3.55x faster at 720p L=19320!).
++        constexpr int tiles     = Mode == Kernel::FP16 && D == 128 ? (replicate ? 1 : 2) : 4;
+         constexpr bool wide_fp8 = Mode == Kernel::FP8 && D == 128;
+         const int plane         = blockIdx.y;
+         const int kv            = plane / (p.hq / p.hk);
+@@ -336,18 +337,15 @@ namespace sd_hip::sage {
+                 }
+             }
+             sum = sum * rescale + tile_sum * weight;
+-            if constexpr (wide_fp8) {
+-                // On long sequences most tiles leave the running maximum unchanged.
+-                if (rescale != 1.f) {
++            // On long sequences most tiles leave the running maximum unchanged.
++            const bool need_rescale = (rescale != 1.f);
++            if (need_rescale) {
+ #pragma unroll
+-                    for (int d = 0; d < D / 16; ++d)
+-                        out[d] *= rescale;
+-                }
++                for (int d = 0; d < D / 16; ++d)
++                    out[d] *= rescale;
+             }
+ #pragma unroll
+             for (int d = 0; d < D / 16; ++d) {
+-                if constexpr (!wide_fp8)
+-                    out[d] *= rescale;
+                 Int8 dot = {};
+ #pragma unroll
+                 for (int t = 0; t < tiles; ++t) {

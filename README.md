@@ -1,80 +1,75 @@
 # Wan2.2 & Qwen-Image 2.1 on AMD RDNA 3 (Windows ROCm 10.1.0)
 
 > **Attribution & Scope (Read First)**
-> - **End-to-end `sd-cli.exe` runs (`63.74 s` video, `72.17 s` image):** **100% upstream [leejet/stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)** (`master-1285-bb0f1a6`, Windows ROCm 10.1.0 build — HIP MMA Flash Attention, SageAttention, INT8 linear mode, `conv2d`/`conv3d` implicit GEMM, and Spectrum caching).
-> - **Custom standalone kernel (`wan-vae-rs/`):** **100% our own** RDNA 3 (`gfx1100`) zero-`im2col` Wave32 WMMA `causal_conv3d` 3×3×3 HIP kernels (**FP16 `56.1 TFLOPS` / INT8 `93.2 TOPS`**, beating `rocBLAS` by `1.16×`–`1.94×`!) with a Rust (`cargo`) host driver — standalone kernel benchmark, not yet wired into `sd-cli.exe`.
-> - Models: **Wan Team / Alibaba** (`Wan2.2-TI2V-5B`), **Qwen Team** (`Qwen-Image-2.1`), **Unsloth** (GGUF & safetensors packaging).
+> - **Base engine:** Upstream [leejet/stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) (`addada6` / `master-1285-bb0f1a6`) + [leejet/ggml](https://github.com/leejet/ggml) (`a40bdf1`) — HIP MMA Flash Attention, SageAttention, INT8 linear mode (`hipBLASLt`), `conv2d`/`conv3d` implicit GEMM, and Spectrum caching.
+> - **Our contributions (custom RDNA 3 `gfx1100`/`gfx1151` patches + standalone Rust/HIP library):**
+>   1. **[`patches/ggml-hip-rdna3-conv-cpy.patch`](patches/ggml-hip-rdna3-conv-cpy.patch)** (`conv3d.cu`, `conv2d.cu`, `cpy.cu`):
+>      - Integrated zero-`im2col` Wave32 WMMA (`v_wmma_f32_16x16x16_f16_w32`) `3×3×3` `conv3d` (`BK=32/64`, slabbed `<=768 MiB`, nested loops, zero div/mod, coalesced `NCDHW` F32 epilogue directly into `dst`, `GGML_HIP_CONV3D_V9=0` rollback).
+>      - Same Wave32 WMMA fast path for `3×3` `conv2d` (`GGML_HIP_CONV2D_V9=0` rollback) — eliminates `ggml`'s 16-scalar `ds_read_u16` `load_ldmatrix_trans` + div/mod scalar loads on RDNA 3.
+>      - Coalesced `float4` contiguous-inner-block + batched `32×32` shared-memory tiled transpose for 4D `F32` `CONT`/`CPY` permutes (`GGML_HIP_CPY_FAST=0` rollback) — fixes `cpy_scalar`'s `~50 GB/s` fallback (**`8.01×` faster** `CONT` in `Wan2.2-VAE`!).
+>   2. **[`patches/sdcpp-hip-rdna3-sage-i8.patch`](patches/sdcpp-hip-rdna3-sage-i8.patch)** (`hip_sage_kernels.cuh`, `hip_i8_gemm.cpp`):
+>      - **One-line RDNA 3 SageAttention `tiles = 1` VGPR-spill fix** at `FP16 D=128` (`replicate=true`): **`3.55×` faster** standalone (`23.76 → 84.44 TFLOPS` at `L=19,320`), **`-2.05 s/it` (`-14.4 s` sample)** end-to-end at `1280×720×81`.
+>      - Enabled `if (rescale != 1.f)` fast-skip on RDNA 3 `FP16`/`INT8` (previously RDNA 4 FP8 only).
+>      - Unlocked `32 MiB` reusable `hipBLASLt` workspace + expanded heuristic candidates `8 → 64` (`SD_HIP_I8_LT_WS=0` rollback).
+>   3. **[`wan-vae-rs/`](wan-vae-rs/)**: our standalone Rust + HIP RDNA 3 `causal_conv3d` microbenchmark library (`v1..v10`: **`v9_f16_k64` `68.65 TFLOPS`**, **`v8_i8_k128` `108.82 TOPS`**).
+> - **Optional fast-drafting checkpoints/VAEs (third-party):** `hum-ma/Wan2.2-TI2V-5B-Turbo-GGUF` (4-step `CFG=1.0` LoRA), `lightx2v/Autoencoders` (`taew2_2.safetensors`, 22.8 MB).
+> - **Models:** **Wan Team / Alibaba** (`Wan2.2-TI2V-5B`), **Qwen Team** (`Qwen-Image-2.1`), **Unsloth** (packaging).
 
 ---
 
 ## Verified Benchmarks (Windows 11, AMD RX 7900 XT 20 GB `gfx1100`)
 
-### 1. Video: `Wan2.2-TI2V-5B-Q8_0.gguf` (`832×480`, `49` frames, `12` steps)
+### 1. Video `1280×720×81` (`5.06 s` Native 720p @ 16 fps, `Wan2.2-TI2V-5B-Q8_0.gguf`)
 
-| Engine / Flags | Step Time | Sampling (12 steps) | VAE Decode | Total Wall | Notes |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| Legacy Vulkan (`bfbef5b`), no FA, `te=cpu` | `~135 s/it` *(timeout >420 s @ 4s)* | `~22–25 min` | — | **`~22–25 min`** | Unusable without FA |
-| Legacy Vulkan (`bfbef5b`), `--diffusion-fa`, `te=cpu` | `4.12 s/it` | `23.16 s` *(4s)* | `127.86 s` | `187.1 s` *(4s)* | **`32.8×`** faster DiT from FA alone |
-| ROCm 10.1.0 (`bb0f1a6`), `--fa`, `te=rocm0`, tiling | `2.62 s/it` | `37.58 s` | `37.14 s` | `84.8 s` | No 4 GB Vulkan buffer cap |
-| ROCm 10.1.0, `--fa`, `te=rocm0`, **no `--vae-tiling`** | `2.62 s/it` | `37.56 s` | **`31.62 s`** | `79.2 s` | Saves `5.5 s` on 20 GB VRAM |
-| ROCm 10.1.0, `--attn-type flash --cache-mode spectrum` | `2.61 s/it` *(4/12 reused)* | `27.01 s` | `31.56 s` | `68.20 s` | `PSNR 28.68 dB` vs full 12-step |
-| ROCm 10.1.0, **`--linear-type i8`** + flash + spectrum | **`2.25 s/it`** *(`-13.8%`)* | `24.87 s` | `31.63 s` | `66.19 s` | Clean `dit=i8` / `i8` win |
-| ROCm 10.1.0, **`--attn-type sage`** + flash + spectrum | `2.56 s/it` | `26.60 s` | `31.60 s` | `67.89 s` | Slight win over pure flash |
-| ROCm 10.1.0, `--cache-option warmup=3,stop=0.95` | `2.62 s/it` *(5/12 reused)* | `24.46 s` | `31.60 s` | `65.77 s` | Extra skipped step |
-| **Stacked (`sage + i8 + spectrum warmup=3,stop=0.95`)** | **`2.21 s/it`** *(5/12 reused)* | **`22.34 s`** | **`31.66 s`** | **`63.74 s`** | **`~21×–23×` faster! `PSNR 32.47 dB`** |
+| Configuration | Step Time | Sampling | VAE Decode | Total `5 s` 720p | Est. `10 s` (`2×5 s`) | Speedup vs stock |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock `sd-rocm-bb0f1a6`, 12 steps + Spectrum, default tiling (`36` tiles) | `12.82 s/it` | `~99 s` | `~214 s` | `~322 s` (`5.37 min`) | `~10.7 min` | `1.00×` |
+| + Custom RDNA 3 VAE stack (`conv3d v9` + tiled `cpy.cu` + `conv2d v9`) | `12.74 s/it` | `97.65 s` | **`102.92 s`** (`2.82 s/it`) | `210.25 s` (`3.50 min`) | `~7.0 min` | **`1.53×`** (`2.08×` VAE) |
+| + **`SageAttention T=1` fix** (`36` tiles) | **`10.69 s/it`** | **`83.24 s`** | `102.98 s` | `195.96 s` (`3.27 min`) | `~6.5 min` | **`1.64×`** |
+| + **`--vae-tile-size 512x512`** (`8` tiles) | `10.71 s/it` | `~83.2 s` | **`87.41 s`** | **`~179 s` (`2.99 min`)** | **`~6.0 min`** | **`1.80×`** (`2.45×` VAE) |
+| + **4-step Turbo LoRA** (`CFG=1.0`, `at_runtime`) + full VAE (`512×512`) | `6.48 s/it` *(4 steps)* | **`34.82 s`** | `87.55 s` | **`131.96 s` (`2.20 min`)** | **`~4.1 min`** | **`2.44×`** |
+| + **4-step Turbo LoRA + `taew2_2.safetensors`** (`22.8 MB`) | `6.48 s/it` *(4 steps)* | **`34.87 s`** | **`4.30 s`** | **`48.71 s` (`0.81 min`)** | **`~1.5 min`** | **`6.61×`** (`49.8×` VAE) |
 
-- **Negative / control checks:**
-  - `--conv-direct auto,vae=off`: VAE jumped **`31.57 s → 98.98 s`** (proves ROCm 10.1.0's auto **`conv3d` implicit GEMM** gives a **`3.13×`** VAE speedup!).
-  - `--attn-type int8`: slightly slower (`2.64 s/it`, `68.53 s`).
-  - `--batched-cfg off`: neutral (`68.32 s`).
-  - `--cache-mode easycache`: skipped only `1/12` (`82.3 s`); `cache-dit`: skipped `0/12` (`84.7 s`).
-  - `832×480×25` frames, `12` steps: **`42.98 s`** (`1.32 s/it`).
-  - `832×480×49` frames, `16` steps: **`70.60 s`** (`2.23 s/it`, `6/16` reused).
+> **Important LoRA note:** always keep default **`--lora-apply-mode at_runtime`** (`forward`) with `Q8_0` GGUF! `--lora-apply-mode immediately` (merging FP16 LoRA into quantized `Q8_0` weights) corrupted video output into noise during testing.
 
-### 2. Image: `Qwen-Image-2.1` (full BF16 `13.6 GB` DiT + `15.5 GB` TE, `1024×1024`, `12` steps)
+### 2. Video `832×480×49` (`12` steps + Spectrum `warmup=3,stop=0.95`, no tiling)
 
-> **Sharded safetensors tip:** pass the `.safetensors.index.json` files directly to `--diffusion-model` and `--llm` (passing shard 1 or a directory fails in `sd-cli.exe`).
+| Build | `sample` | `vae_decode` | Total `DGL` Wall | Parity vs Stock |
+| :--- | ---: | ---: | ---: | :--- |
+| Legacy Vulkan (`bfbef5b`), no FA, `te=cpu` | `~22–25 min` | — | `~22–25 min` | — |
+| Stock ROCm 10.1.0 (`bb0f1a6`), `sage + i8 + spectrum` | `22.44 s` | `31.51 s` | `63.89 s` | baseline |
+| + `conv3d v9` only | `22.44 s` | `22.92 s` (`1.37×`) | `54.94 s` (`1.16×`) | `PSNR 57.77–58.93 dB` |
+| + `conv3d v9` + tiled `cpy.cu` (`11,515.7 → 1,437.8 ms` = **`8.01×`**) | `22.30 s` | `13.48 s` *(w/ timer)* | — | bit-exact FP32 |
+| **+ `conv2d v9` (`2,225.2 → 873.1 ms` = `2.55×`) + `Sage T=1` + `hip_i8_lt`** | **`21.90 s`** | **`11.56 s`** (**`2.73×`**) | **`43.04 s`** (**`1.48×`**) | **`PSNR 58.33–59.83 dB`** |
 
-| Flags (`--auto-fit on`) | Step Time | Sampling | VAE Decode | Total Wall |
+### 3. Image `Qwen-Image-2.1` (full BF16 `13.6 GB` DiT + `15.5 GB` TE, `1024×1024`, `12` steps)
+
+| Build / Flags (`--auto-fit on`) | Step Time | Sampling | VAE Decode | Total Wall |
 | :--- | ---: | ---: | ---: | ---: |
-| `--attn-type flash` | `4.99 s/it` | `76.21 s` | `2.30 s` | `97.02 s` |
-| **`--attn-type sage --linear-type i8 --cache-mode spectrum --cache-option warmup=3,stop=0.95`** | `4.99 s/it` *(5/12 reused)* | **`51.25 s`** *(`-32.8%`)* | **`2.28 s`** | **`72.17 s`** *(`-25.6%`)* |
-
-*(On BF16 `Qwen-Image-2.1`, `--linear-type i8` is neutral at `4.99 s/it`; Spectrum's `5/12` reused steps drove the entire speedup with sharper visual output.)*
+| Stock ROCm 10.1.0, `--attn-type flash` | `4.99 s/it` | `76.21 s` | `2.30 s` | `97.02 s` |
+| Stock ROCm 10.1.0, `sage + i8 + spectrum warmup=3,stop=0.95` | `4.99 s/it` | `51.25 s` | `2.28 s` | `72.17 s` |
+| **Our RDNA 3 patched build** (`sage T=1 + i8 + spectrum`) | **`4.90 s/it`** | **`50.63 s`** *(`-33.6%`)* | **`1.73 s`** *(`1.33×`)* | **`70.65 s`** *(`-27.2%`)* |
 
 ---
 
-## 3. Custom Kernel: `wan-vae-rs/` (100% Our Own Rust + RDNA 3 HIP WMMA `causal_conv3d`)
+## Key RDNA 3 (`gfx1100`) Hardware Findings
+- **RX 7900 XT silicon ceiling (`84` CUs):** On RDNA 3, **both** `v_wmma_f32_16x16x16_f16_w32` and `v_wmma_i32_16x16x16_iu8_w32` execute at **`32` cycles/inst** (`~103–109` TFLOPS/TOPS boost peak — *not* 206 TOPS, which is RDNA 4 `gfx1200`).
+  - Our standalone `v8_i8_k128` `conv3d` hit **`108.82 TOPS`** and `hipBLASLt` `480p_FFN_up` hit **`109.32 TOPS`** (~100% of silicon peak).
+  - `hipBLASLt`'s `gfx1100` `I8II` table only exposes **6 algorithms** via `getAllAlgos`, all peaking at `102–109 TOPS`.
+- **Standalone `wan-vae-rs/` (`832×480×49` `wan2.2_vae` shapes, FP32 oracle `max_err = 0.000061`):**
+  - `rocBLAS` `im2col` FP16: `6.53 s` | `v1_f16_64`: `5.62 s` | **`v9_f16_k64` (BK=64, zero div/mod): `4.79 s` (`68.65 TFLOPS`, `6.61×` vs stock)** | **`v8_i8_k128`: `2.90 s` (`108.82 TOPS`, `10.90×` vs stock)**.
+- **Per-op profiling inside `sd-cli.exe` (`Wan2.2-VAE` `832×480×49`):**
+  - Before `cpy.cu` fix, **48.8%** (`11,515.7 ms`) of VAE decode was uncoalesced 4D `CONT` (`cpy_scalar`), while our `v9 conv3d` was already down to `5.38 s` (`4.70 s` WMMA compute).
 
-`wan2.2_vae` decode (`31.66 s` = **50% of the entire `63.74 s` clip**) is dominated by 28 `3×3×3` causal `conv3d` layers (`~322 TFLOPs` at `832×480×49`). At `~10.2 TFLOPS`, `sd-rocm-bb0f1a6` runs at only ~16% of RX 7900 XT's measured FP16 WMMA speed.
-
-[`wan-vae-rs/`](wan-vae-rs/) implements **zero-`im2col` implicit-GEMM Wave32 WMMA** `causal_conv3d` (`t:[2,0], h:[1,1], w:[1,1]`) directly in HIP (`gfx1100`) driven from Rust (`cargo`), verified against an FP32 oracle (`max_err = 0.000061` across all FP16 kernels):
-
-| Implementation (exact `wan2.2_vae` `832×480×49` shapes) | Projected `conv3d` Total | Peak / Sustained Rate | vs. `sd.cpp` (`31.66 s`) | vs. `rocBLAS` |
-| :--- | ---: | ---: | ---: | ---: |
-| `sd-rocm-bb0f1a6` actual *(whole VAE, incl. norm/SiLU/resample)* | `31.66 s` | `~10.2 TFLOPS` | `1.00×` | — |
-| Chunked-`T` `im2col` + `rocBLAS` FP16 | `6.53 s` | `38.0–54.3 TFLOPS` | `4.85×` | `1.00×` |
-| **`v1_64x64` custom FP16 WMMA** *(single-buf, `10.2 KB` LDS)* | **`5.62 s`** | **`49.9–56.1 TFLOPS`** | **`5.63×`** | **`+16.2%`** *(up to `+39.7%`)* |
-| `v2_64x128_db` / `v3_128x64_db` / `v4_64x64_db` *(double-buf)* | `6.41 / 6.98 / 7.59 s` | `38.8–52.4 TFLOPS` | `4.17–4.94×` | slower *(occupancy drop!)* |
-| **`v6_64_i8` custom INT8 `iu8` WMMA** *(bench only)* | **`3.36 s`** | **`78.4–93.2 TOPS`** | **`9.43×`** | **`1.94×`** *(up to `2.38×`)* |
-
-*(Honest note: `wan-vae-rs` numbers are standalone `conv3d` kernel benchmarks on the exact `wan2.2_vae` decoder shapes — **not yet wired into `sd-rocm-bb0f1a6`'s prebuilt binary**. `v6_64_i8` still needs real activation quantization + PSNR gating on actual VAE tensors. Key RDNA 3 finding: single-buffered `64×64×32` (`10.2 KB` LDS, high occupancy) crushed double-buffered `v2/v3/v4` by up to **+35%**.)*
-
----
-
-## Quick Start (Windows PowerShell)
-
-Download the official `sd-master-bb0f1a6-bin-win-rocm-10.1.0-x64.zip` release from [leejet/stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp/releases) and ensure your ROCm SDK `bin` directory (`hipblas.dll` / `rocblas.dll`) is on `PATH`.
-
-- **Video (`Wan2.2-TI2V-5B`):** see [`scripts/run_wan22.ps1`](scripts/run_wan22.ps1)
-- **Image (`Qwen-Image-2.1`):** see [`scripts/run_qwen_image.ps1`](scripts/run_qwen_image.ps1)
-- **Benchmarks:** [`scripts/bench_wan22.py`](scripts/bench_wan22.py), [`scripts/bench_wan22_rocm_tune.py`](scripts/bench_wan22_rocm_tune.py), [`scripts/bench_wan22_push.py`](scripts/bench_wan22_push.py)
-
-### Quality Tips Observed
-- For `Wan2.2-TI2V-5B`, use **`--flow-shift 5.0 --sampling-method euler --cfg-scale 4.0`** (at `4` steps or `--flow-shift 3.0` on very dark scenes, frames can stay under-denoised).
-- On 20 GB VRAM at `832×480×49`, omit `--vae-tiling` to save `~5.5 s` per clip (re-enable for larger resolutions/longer videos).
-- Always run **`--attn-type flash`** or **`--attn-type sage`** — never omit Flash Attention on Wan2.2.
+## Applying the Patches
+```bash
+git clone --depth 1 https://github.com/leejet/stable-diffusion.cpp sd-cpp-src
+git -C sd-cpp-src submodule update --init --depth 1 ggml
+git -C sd-cpp-src/ggml apply /path/to/patches/ggml-hip-rdna3-conv-cpy.patch
+git -C sd-cpp-src      apply /path/to/patches/sdcpp-hip-rdna3-sage-i8.patch
+```
+Rollback env toggles (all default ON): `GGML_HIP_CONV3D_V9=0`, `GGML_HIP_CONV2D_V9=0`, `GGML_HIP_CPY_FAST=0`, `SD_HIP_I8_LT_WS=0`.
 
 ## Credits
-- **leejet & contributors** — [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) (Windows ROCm 10.1.0 build, Flash/SageAttention, implicit GEMM `conv2d`/`conv3d`, `i8` linear, Spectrum caching).
-- **Wan Team / Alibaba** (`Wan2.2-TI2V-5B`), **Qwen Team** (`Qwen-Image-2.1`), **Unsloth** (packaging).
+- **leejet & contributors** — [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) & [ggml](https://github.com/leejet/ggml)
+- **Wan Team / Alibaba** (`Wan2.2-TI2V-5B`), **Qwen Team** (`Qwen-Image-2.1`), **Unsloth** (packaging), **hum-ma** (`Wan2.2-TI2V-5B-Turbo` LoRA), **LightX2V** (`taew2_2`).
