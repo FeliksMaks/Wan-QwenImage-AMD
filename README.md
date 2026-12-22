@@ -1,10 +1,9 @@
 # Wan2.2 & Qwen-Image 2.1 on AMD RDNA 3 (Windows ROCm 10.1.0)
 
 > **Attribution & Scope (Read First)**
-> **100% of the inference engine and GPU kernels are upstream work** — this repository contains **0 lines of custom `stable-diffusion.cpp` kernel code**.
-> - Engine: **[leejet/stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)** (`master-1285-bb0f1a6`, official Windows ROCm 10.1.0 build — including HIP MMA Flash Attention, SageAttention, INT8 linear mode, `conv2d`/`conv3d` implicit GEMM, and Spectrum caching).
+> - **End-to-end `sd-cli.exe` runs (`63.74 s` video, `72.17 s` image):** **100% upstream [leejet/stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)** (`master-1285-bb0f1a6`, Windows ROCm 10.1.0 build — HIP MMA Flash Attention, SageAttention, INT8 linear mode, `conv2d`/`conv3d` implicit GEMM, and Spectrum caching).
+> - **Custom standalone kernel (`wan-vae-rs/`):** **100% our own** RDNA 3 (`gfx1100`) zero-`im2col` Wave32 WMMA `causal_conv3d` 3×3×3 HIP kernels (**FP16 `56.1 TFLOPS` / INT8 `93.2 TOPS`**, beating `rocBLAS` by `1.16×`–`1.94×`!) with a Rust (`cargo`) host driver — standalone kernel benchmark, not yet wired into `sd-cli.exe`.
 > - Models: **Wan Team / Alibaba** (`Wan2.2-TI2V-5B`), **Qwen Team** (`Qwen-Image-2.1`), **Unsloth** (GGUF & safetensors packaging).
-> - **Our actual contribution:** identifying why legacy Windows Vulkan builds stalled at `~135 s/step` (`~22–25 min`), switching to the official Windows ROCm 10.1.0 build, running apples-to-apples A/B sweeps across `--attn-type`, `--linear-type`, `--conv-direct`, `--batched-cfg`, `--vae-tiling`, and `--cache-mode`, documenting the `.safetensors.index.json` loading trick for sharded `Qwen-Image-2.1`, and sharing verified launch/benchmark scripts.
 
 ---
 
@@ -42,6 +41,24 @@
 | **`--attn-type sage --linear-type i8 --cache-mode spectrum --cache-option warmup=3,stop=0.95`** | `4.99 s/it` *(5/12 reused)* | **`51.25 s`** *(`-32.8%`)* | **`2.28 s`** | **`72.17 s`** *(`-25.6%`)* |
 
 *(On BF16 `Qwen-Image-2.1`, `--linear-type i8` is neutral at `4.99 s/it`; Spectrum's `5/12` reused steps drove the entire speedup with sharper visual output.)*
+
+---
+
+## 3. Custom Kernel: `wan-vae-rs/` (100% Our Own Rust + RDNA 3 HIP WMMA `causal_conv3d`)
+
+`wan2.2_vae` decode (`31.66 s` = **50% of the entire `63.74 s` clip**) is dominated by 28 `3×3×3` causal `conv3d` layers (`~322 TFLOPs` at `832×480×49`). At `~10.2 TFLOPS`, `sd-rocm-bb0f1a6` runs at only ~16% of RX 7900 XT's measured FP16 WMMA speed.
+
+[`wan-vae-rs/`](wan-vae-rs/) implements **zero-`im2col` implicit-GEMM Wave32 WMMA** `causal_conv3d` (`t:[2,0], h:[1,1], w:[1,1]`) directly in HIP (`gfx1100`) driven from Rust (`cargo`), verified against an FP32 oracle (`max_err = 0.000061` across all FP16 kernels):
+
+| Implementation (exact `wan2.2_vae` `832×480×49` shapes) | Projected `conv3d` Total | Peak / Sustained Rate | vs. `sd.cpp` (`31.66 s`) | vs. `rocBLAS` |
+| :--- | ---: | ---: | ---: | ---: |
+| `sd-rocm-bb0f1a6` actual *(whole VAE, incl. norm/SiLU/resample)* | `31.66 s` | `~10.2 TFLOPS` | `1.00×` | — |
+| Chunked-`T` `im2col` + `rocBLAS` FP16 | `6.53 s` | `38.0–54.3 TFLOPS` | `4.85×` | `1.00×` |
+| **`v1_64x64` custom FP16 WMMA** *(single-buf, `10.2 KB` LDS)* | **`5.62 s`** | **`49.9–56.1 TFLOPS`** | **`5.63×`** | **`+16.2%`** *(up to `+39.7%`)* |
+| `v2_64x128_db` / `v3_128x64_db` / `v4_64x64_db` *(double-buf)* | `6.41 / 6.98 / 7.59 s` | `38.8–52.4 TFLOPS` | `4.17–4.94×` | slower *(occupancy drop!)* |
+| **`v6_64_i8` custom INT8 `iu8` WMMA** *(bench only)* | **`3.36 s`** | **`78.4–93.2 TOPS`** | **`9.43×`** | **`1.94×`** *(up to `2.38×`)* |
+
+*(Honest note: `wan-vae-rs` numbers are standalone `conv3d` kernel benchmarks on the exact `wan2.2_vae` decoder shapes — **not yet wired into `sd-rocm-bb0f1a6`'s prebuilt binary**. `v6_64_i8` still needs real activation quantization + PSNR gating on actual VAE tensors. Key RDNA 3 finding: single-buffered `64×64×32` (`10.2 KB` LDS, high occupancy) crushed double-buffered `v2/v3/v4` by up to **+35%**.)*
 
 ---
 
