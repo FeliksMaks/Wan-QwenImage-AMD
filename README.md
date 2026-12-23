@@ -1,4 +1,4 @@
-# Wan2.2 & Qwen-Image 2.1 on AMD RDNA 3 (Windows ROCm 10.1.0)
+# LTX-2.5, Wan2.2 & Qwen-Image 2.1 on AMD RDNA 3 / 3.5 (Windows ROCm 10.1.0)
 
 > **Attribution & Scope (Read First)**
 > - **Base engine:** Upstream [leejet/stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) (`addada6` / `master-1285-bb0f1a6`) + [leejet/ggml](https://github.com/leejet/ggml) (`a40bdf1`) — HIP MMA Flash Attention, SageAttention, INT8 linear mode (`hipBLASLt`), `conv2d`/`conv3d` implicit GEMM, and Spectrum caching.
@@ -13,7 +13,7 @@
 >      - Unlocked `32 MiB` reusable `hipBLASLt` workspace + expanded heuristic candidates `8 → 64` (`SD_HIP_I8_LT_WS=0` rollback).
 >   3. **[`wan-vae-rs/`](wan-vae-rs/)**: our standalone Rust + HIP RDNA 3 `causal_conv3d` microbenchmark library (`v1..v10`: **`v9_f16_k64` `68.65 TFLOPS`**, **`v8_i8_k128` `108.82 TOPS`**).
 > - **Optional fast-drafting checkpoints/VAEs (third-party):** `hum-ma/Wan2.2-TI2V-5B-Turbo-GGUF` (4-step `CFG=1.0` LoRA), `lightx2v/Autoencoders` (`taew2_2.safetensors`, 22.8 MB).
-> - **Models:** **Wan Team / Alibaba** (`Wan2.2-TI2V-5B`), **Qwen Team** (`Qwen-Image-2.1`), **Unsloth** (packaging).
+> - **Models:** **Lightricks** (`LTX-2.5 22B Distilled` + Video/Audio VAEs), **Google** (`Gemma 4 12B` text encoder), **Wan Team / Alibaba** (`Wan2.2-TI2V-5B`), **Qwen Team** (`Qwen-Image-2.1`), **Unsloth** (GGUF packaging).
 
 ---
 
@@ -42,7 +42,21 @@
 | + `conv3d v9` + tiled `cpy.cu` (`11,515.7 → 1,437.8 ms` = **`8.01×`**) | `22.30 s` | `13.48 s` *(w/ timer)* | — | bit-exact FP32 |
 | **+ `conv2d v9` (`2,225.2 → 873.1 ms` = `2.55×`) + `Sage T=1` + `hip_i8_lt`** | **`21.90 s`** | **`11.56 s`** (**`2.73×`**) | **`43.04 s`** (**`1.48×`**) | **`PSNR 58.33–59.83 dB`** |
 
-### 3. Image `Qwen-Image-2.1` (full BF16 `13.6 GB` DiT + `15.5 GB` TE, `1024×1024`, `12` steps)
+### 3. LTX-2.5 22B Distilled (Dual-GPU: RX 7900 XT `gfx1100` + Strix Halo 8060S `gfx1151`, Video + Audio)
+
+Split: `rocm1` (Radeon 8060S, 43.7 GB UMA) runs `gemma4-12b-with-proj-ltx-2.5-bf16.safetensors` (`24.46 GB`); `rocm0` (RX 7900 XT, 20 GB) runs the 22B `UD-Q4_K_XL` DiT (`13.04 GB`) + Video VAE (`1.35 GB`) + Audio VAE (`0.34 GB`). Uses `--attn-type sage --linear-type i8 --vae-tiling --vae-tile-size 512x512`, `8` steps, `CFG=1.0`, `euler`.
+
+| Preset | Resolution / Frames | `encode_prompt` | Sample (`8` steps) | Video VAE | Audio VAE | Total `DGL` Wall |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| Single-GPU `te=cpu` | `768×512×49` (`2.04 s` @ 24 fps) | `61.37 s` | `31.60 s` (`1.71 s/it`) | `2.81 s` | `1.38 s` | `101.86 s` |
+| **Dual-GPU `te=rocm1`** | `768×512×49` (`2.04 s` @ 24 fps) | **`19.58 s`** *(`3.13×`)* | **`30.27 s`** (`1.68 s/it`) | **`2.82 s`** | **`1.40 s`** | **`58.63 s`** *(`-42.4%`)* |
+| **Dual-GPU `te=rocm1`** | `1280×720` → `1280×736`\* `×121` (`5.04 s` @ 24 fps) | **`22.96 s`** | **`94.23 s`** (`9.24 s/it`) | **`17.30 s`** *(8 tiles)* | **`2.43 s`** | **`145.60 s` (`2.43 min`)** |
+
+*\*Requesting `-W 1280 -H 720` outputs `1280×736` (rounded up to a multiple of 32 by the LTX-2.5 encoder/VAE). Step 1 takes ~18–29 s in all modes (one-time graph/upload init, verified identical in `sage+raw`).*
+
+Dual-GPU attention/linear sweep (`768×512×49`): **`sage + i8` `1.68 s/it` (`58.63 s`)** | `flash + i8` `1.78 s/it` (`65.93 s`) | `sol + i8` `1.83 s/it` (`67.84 s`) | `sage + raw` `2.12 s/it` (`66.76 s`). Run via [`scripts/run_ltx25.ps1`](scripts/run_ltx25.ps1) (pass `-OutMp4` to preserve audio with `-c:a aac`).
+
+### 4. Image `Qwen-Image-2.1` (full BF16 `13.6 GB` DiT + `15.5 GB` TE, `1024×1024`, `12` steps)
 
 | Build / Flags (`--auto-fit on`) | Step Time | Sampling | VAE Decode | Total Wall |
 | :--- | ---: | ---: | ---: | ---: |
@@ -61,15 +75,17 @@
 - **Per-op profiling inside `sd-cli.exe` (`Wan2.2-VAE` `832×480×49`):**
   - Before `cpy.cu` fix, **48.8%** (`11,515.7 ms`) of VAE decode was uncoalesced 4D `CONT` (`cpy_scalar`), while our `v9 conv3d` was already down to `5.38 s` (`4.70 s` WMMA compute).
 
-## Applying the Patches
+## Applying the Patches & Building (Dual-Arch `gfx1100;gfx1151`)
 ```bash
 git clone --depth 1 https://github.com/leejet/stable-diffusion.cpp sd-cpp-src
 git -C sd-cpp-src submodule update --init --depth 1 ggml
 git -C sd-cpp-src/ggml apply /path/to/patches/ggml-hip-rdna3-conv-cpy.patch
 git -C sd-cpp-src      apply /path/to/patches/sdcpp-hip-rdna3-sage-i8.patch
 ```
+Build with `-DSD_HIPBLAS=ON -DGGML_HIP=ON -DAMDGPU_TARGETS="gfx1100;gfx1151" -DGPU_TARGETS="gfx1100;gfx1151" -DCMAKE_CXX_FLAGS="-D__HIP_PLATFORM_AMD__=1 --offload-arch=gfx1100 --offload-arch=gfx1151"` for both RX 7900 XT and Strix Halo 8060S in one binary.
+
 Rollback env toggles (all default ON): `GGML_HIP_CONV3D_V9=0`, `GGML_HIP_CONV2D_V9=0`, `GGML_HIP_CPY_FAST=0`, `SD_HIP_I8_LT_WS=0`.
 
 ## Credits
 - **leejet & contributors** — [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) & [ggml](https://github.com/leejet/ggml)
-- **Wan Team / Alibaba** (`Wan2.2-TI2V-5B`), **Qwen Team** (`Qwen-Image-2.1`), **Unsloth** (packaging), **hum-ma** (`Wan2.2-TI2V-5B-Turbo` LoRA), **LightX2V** (`taew2_2`).
+- **Lightricks** (`LTX-2.5 22B Distilled` & VAEs), **Google** (`Gemma 4 12B`), **Wan Team / Alibaba** (`Wan2.2-TI2V-5B`), **Qwen Team** (`Qwen-Image-2.1`), **Unsloth** (GGUF packaging), **hum-ma** (`Wan2.2-TI2V-5B-Turbo` LoRA), **LightX2V** (`taew2_2`).
